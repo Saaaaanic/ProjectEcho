@@ -1,0 +1,956 @@
+use crate::audio::{self, Session, Source};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::*},
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub fn id() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string()
+}
+pub fn clip_name() -> String {
+    let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds
+    )
+}
+pub fn tool(name: &str) -> Result<Command> {
+    let exe = std::env::current_exe()?.with_file_name(format!("{name}.exe"));
+    #[cfg(test)]
+    let exe = if exe.exists() {
+        exe
+    } else {
+        std::env::current_dir()?
+            .join("target/release")
+            .join(format!("{name}.exe"))
+    };
+    let mut cmd = Command::new(exe);
+    cmd.creation_flags(0x08000000)
+        .args(["-hide_banner", "-loglevel", "error"])
+        .stdin(Stdio::null());
+    Ok(cmd)
+}
+pub fn json(path: &Path, obj: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(obj)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub cache_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub gain: Vec<u32>,
+    #[serde(default)]
+    pub apps: bool,
+    pub monitor: String,
+    pub height: u32,
+    pub fps: u32,
+    pub rate: u32,
+    pub minutes: u32,
+    pub sources: Vec<Source>,
+    pub games: String,
+    pub roots: Vec<PathBuf>,
+    pub key: String,
+    pub startup: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cache_folder: None,
+            monitor: String::new(),
+            gain: vec![100],
+            apps: false,
+            height: 1080,
+            fps: 60,
+            rate: 12,
+            minutes: 5,
+            sources: vec![Source::Pc("Default output".into())],
+            games: "dota2.exe=Dota 2".into(),
+            roots: vec![
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+                    .join("Videos")
+                    .join("ProjectEcho"),
+            ],
+            key: "Ctrl+Shift+F10".into(),
+            startup: true,
+        }
+    }
+}
+impl Settings {
+    pub fn cache_dir(&self) -> Result<PathBuf> {
+        let parent = self
+            .cache_folder
+            .as_ref()
+            .or(self.roots.last())
+            .context("Choose replay storage")?;
+        ensure!(parent.is_absolute(), "Choose an absolute replay folder");
+        Ok(parent.join(".ProjectEcho-Replay"))
+    }
+}
+
+struct SessionDir(PathBuf);
+
+fn clean_session(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let numeric = |s: &str| s.parse::<usize>().is_ok();
+        if name == "encoder.log"
+            || name.strip_suffix(".ts").is_some_and(numeric)
+            || name
+                .strip_suffix(".pcm")
+                .and_then(|v| v.split_once('-'))
+                .is_some_and(|(a, b)| numeric(a) && numeric(b))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+impl Drop for SessionDir {
+    fn drop(&mut self) {
+        clean_session(&self.0);
+    }
+}
+
+pub fn clean_abandoned(cache: &Path) {
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix("session-")
+                .is_some_and(|id| id.len() == 13 && id.parse::<u64>().is_ok())
+            && entry.path().join("encoder.log").is_file()
+        {
+            clean_session(&entry.path());
+        }
+    }
+}
+
+pub struct Part {
+    _session: Arc<SessionDir>,
+    path: PathBuf,
+    bytes: u64,
+    count: usize,
+}
+impl Part {
+    fn pcm(&self, i: usize) -> PathBuf {
+        self.path.with_file_name(format!(
+            "{}-{i}.pcm",
+            self.path.file_stem().unwrap_or_default().to_string_lossy()
+        ))
+    }
+}
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        for i in 0..self.count {
+            let _ = fs::remove_file(self.pcm(i));
+        }
+    }
+}
+#[derive(Debug)]
+pub struct CaptureStall(f64);
+impl std::fmt::Display for CaptureStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FFmpeg is running but produced no complete segment for {:.1} seconds",
+            self.0
+        )
+    }
+}
+impl std::error::Error for CaptureStall {}
+
+pub struct Recorder {
+    pub state: Session,
+    pub nv: bool,
+    session: Arc<SessionDir>,
+    child: Child,
+    listeners: Vec<thread::JoinHandle<()>>,
+    parts: VecDeque<Arc<Part>>,
+    pub next: usize,
+    bytes: u64,
+    started: f64,
+    last_segment: f64,
+    diagnostics: Option<thread::JoinHandle<VecDeque<String>>>,
+}
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for t in self.listeners.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+impl Recorder {
+    pub fn replay_bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn process(&self) -> &Child {
+        &self.child
+    }
+    pub fn start(base: &Path, c: &Settings, monitor: usize, nv: bool) -> Result<Self> {
+        fs::create_dir_all(base).context("Replay folder unavailable. Check Storage settings")?;
+        let root = base.join(format!("session-{}", id()));
+        fs::create_dir(&root).context("Cannot write replay cache. Check Storage settings")?;
+        let session = Arc::new(SessionDir(root.clone()));
+        let state = Session::default();
+        let h = c.height;
+        let w = h * 16 / 9;
+        let fps = c.fps;
+        let convert = if nv {
+            String::new()
+        } else {
+            format!(",scale_d3d11={w}:{h}:nv12")
+        };
+        // Timestamp the first capture before encoder startup latency. Each GOP is one second.
+        let graph = format!(
+            "gfxcapture=hmonitor={monitor}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={fps},setpts='if(eq(N,0),print(PTS*TB,24)*0,PTS-STARTPTS)',fps={fps}{convert}"
+        );
+        let mut cmd = tool("ffmpeg")?;
+        cmd.current_dir(&root).args([
+            "-loglevel",
+            "warning",
+            "-init_hw_device",
+            "d3d11va",
+            "-filter_complex",
+            &graph,
+            "-c:v",
+        ]);
+        if nv {
+            cmd.args([
+                "h264_nvenc",
+                "-preset",
+                "p2",
+                "-tune",
+                "ll",
+                "-no-scenecut",
+                "1",
+            ]);
+        } else {
+            cmd.args(["h264_mf", "-hw_encoding", "1", "-rate_control", "cbr"]);
+        }
+        let mut child = cmd
+            .args([
+                "-b:v",
+                &format!("{}M", c.rate),
+                "-g",
+                &fps.to_string(),
+                "-bf",
+                "0",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-reset_timestamps",
+                "1",
+                "%d.ts",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("Install ffmpeg.exe alongside ProjectEcho")?;
+        let stderr = child.stderr.take().context("Missing capture diagnostics")?;
+        let epoch = state.epoch.clone();
+        // A marker lets startup identify abandoned sessions. Keep FFmpeg's tail
+        // in memory so disk failures cannot erase the reason recording stopped.
+        let _ = File::create(root.join("encoder.log"));
+        let diagnostics = thread::spawn(move || read_diagnostics(stderr, &epoch));
+        let listeners = c
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| state.listen(&root, i, s.clone()))
+            .collect();
+        Ok(Self {
+            state,
+            nv,
+            session,
+            child,
+            listeners,
+            parts: VecDeque::new(),
+            next: 0,
+            bytes: 0,
+            started: audio::clock(),
+            last_segment: audio::clock(),
+            diagnostics: Some(diagnostics),
+        })
+    }
+    pub fn tick(&mut self, c: &Settings) -> Result<()> {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .context("Cannot query capture process")?
+        {
+            bail!("FFmpeg exited ({status})");
+        }
+        let previous = self.next;
+        self.collect_segments(c)
+            .context("Replay cache update failed")?;
+        let now = audio::clock();
+        if self.next != previous {
+            self.last_segment = now;
+        }
+        let idle = now - self.last_segment;
+        if idle >= 30. {
+            return Err(CaptureStall(idle).into());
+        }
+        Ok(())
+    }
+    pub fn idle_seconds(&self) -> f64 {
+        audio::clock() - self.last_segment
+    }
+    pub fn progress_detail(&self) -> String {
+        let path = self.session.0.join(format!("{}.ts", self.next));
+        format!(
+            "pid={} completed={} current_segment_bytes={} audio_clock={:.2}s",
+            self.child.id(),
+            self.next,
+            path.metadata().map_or(0, |m| m.len()),
+            self.state.elapsed()
+        )
+    }
+    pub fn failure_report(&mut self) -> String {
+        let now = audio::clock();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let lines = self
+            .diagnostics
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        let mut report = format!(
+            "pid={} elapsed={:.2}s idle={:.2}s completed={} retained={} bytes={}",
+            self.child.id(),
+            now - self.started,
+            now - self.last_segment,
+            self.next,
+            self.parts.len(),
+            self.bytes
+        );
+        if lines.is_empty() {
+            report.push_str("\n  No FFmpeg warnings or errors");
+        }
+        for line in lines {
+            report.push_str("\n  ");
+            report.push_str(&line);
+        }
+        report
+    }
+    fn collect_segments(&mut self, c: &Settings) -> Result<()> {
+        let previous = self.next;
+        while self
+            .session
+            .0
+            .join(format!("{}.ts", self.next + 1))
+            .exists()
+        {
+            let path = self.session.0.join(format!("{}.ts", self.next));
+            let count = c.sources.len();
+            let bytes = path.metadata()?.len() + count as u64 * audio::BYTES as u64;
+            self.parts.push_back(Arc::new(Part {
+                _session: self.session.clone(),
+                path,
+                bytes,
+                count,
+            }));
+            self.next += 1;
+            self.bytes += bytes;
+        }
+        let limit = c.minutes as usize * 60;
+        let mut budget = 2 << 30;
+        if previous != self.next {
+            let path: Vec<_> = self
+                .session
+                .0
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let mut free = 0;
+            if unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                    path.as_ptr(),
+                    &mut free,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } != 0
+            {
+                // Shorten history first. A pending save may still pin the oldest files.
+                budget = budget.min(
+                    self.bytes
+                        .saturating_sub((512_u64 << 20).saturating_sub(free)),
+                );
+                ensure!(
+                    free > 64 << 20 && budget > 0,
+                    "Replay cache disk nearly full. Choose another folder in Settings > Storage"
+                );
+            }
+        }
+        prune(&mut self.parts, &mut self.bytes, limit, budget);
+        Ok(())
+    }
+    pub fn available(&self) -> usize {
+        self.parts.len()
+    }
+    pub fn freeze(&self, c: &Settings, game: String, elapsed: f64) -> Result<Snapshot> {
+        let end = (elapsed * c.fps as f64).floor() as usize;
+        ensure!(end >= c.fps as usize, "Replay is warming up");
+        let first = self.next - self.parts.len();
+        ensure!(end / c.fps as usize > first, "Waiting for video");
+        Ok(Snapshot {
+            parts: self.parts.clone(),
+            first,
+            end,
+            game,
+            config: c.clone(),
+        })
+    }
+}
+pub struct Snapshot {
+    parts: VecDeque<Arc<Part>>,
+    first: usize,
+    end: usize,
+    pub game: String,
+    config: Settings,
+}
+impl Snapshot {
+    pub fn available(&self) -> usize {
+        (self.end / self.config.fps as usize)
+            .saturating_sub(self.first)
+            .min(self.config.minutes as usize * 60)
+    }
+    pub fn ready(&mut self, r: &Recorder) -> Result<bool> {
+        let limit = self.end.div_ceil(self.config.fps as usize);
+        while self.first + self.parts.len() < limit {
+            let n = self.first + self.parts.len();
+            if n >= r.next {
+                return Ok(false);
+            }
+            self.parts.push_back(
+                r.parts
+                    .get(
+                        n.checked_sub(r.next - r.parts.len())
+                            .context("Replay expired")?,
+                    )
+                    .context("Missing segment")?
+                    .clone(),
+            );
+        }
+        while self.parts.iter().map(|p| p.bytes).sum::<u64>() > 2 << 30 {
+            self.parts.pop_front();
+            self.first += 1;
+        }
+        Ok(true)
+    }
+    pub fn save(self, seconds: usize, job: &Job) -> Result<PathBuf> {
+        ensure!(
+            seconds > 0 && seconds <= self.available(),
+            "Choose a duration within the available replay"
+        );
+        let fps = self.config.fps as usize;
+        let start = self.end - seconds * fps;
+        let skip = start % fps;
+        let folder = self
+            .config
+            .roots
+            .last()
+            .context("Missing clips folder")?
+            .join(self.game);
+        fs::create_dir_all(&folder)?;
+        let name = clip_name();
+        let dest = folder.join(format!("Echo-{name}.mp4"));
+        let data = folder.join(format!("Echo-{name}.echo"));
+        fs::create_dir(&data)?;
+        let mut staging = Staging(Some(data.clone()));
+        let parts: Vec<_> = self
+            .parts
+            .iter()
+            .take(self.end.div_ceil(fps) - self.first)
+            .skip(start / fps - self.first)
+            .collect();
+        let mut manifest = File::create(data.join("input.txt"))?;
+        for part in &parts {
+            let path = part
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('\'', "'\\''");
+            writeln!(manifest, "file '{path}'\nduration 1")?;
+        }
+        drop(manifest);
+        let mut samples = vec![0; audio::BYTES];
+        for i in 0..self.config.sources.len() {
+            let mut cmd = tool("ffmpeg")?;
+            cmd.current_dir(&data).args([
+                "-f",
+                "s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "flac",
+                &format!("{i}.flac"),
+            ]);
+            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            let mut pipe = child.stdin.take().context("Audio input failed")?;
+            let result = (|| -> Result<()> {
+                let mut remaining = seconds * audio::BYTES;
+                let mut offset = skip * audio::BYTES / fps;
+                for part in &parts {
+                    job.check()?;
+                    match File::open(part.pcm(i)) {
+                        Ok(mut f) => {
+                            std::io::Read::read_exact(&mut f, &mut samples)?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => samples.fill(0),
+                        Err(e) => return Err(e.into()),
+                    }
+                    let size = remaining.min(samples.len() - offset);
+                    pipe.write_all(&samples[offset..offset + size])?;
+                    remaining -= size;
+                    offset = 0;
+                }
+                ensure!(remaining == 0, "Incomplete audio history");
+                Ok(())
+            })();
+            drop(pipe);
+            let status = child.wait()?;
+            result?;
+            ensure!(
+                status.success(),
+                "Could not write source audio. Check free space"
+            );
+        }
+        let clip = Clip {
+            title: String::new(),
+            gain: if self.config.gain.len() == self.config.sources.len() {
+                self.config.gain
+            } else {
+                vec![100; self.config.sources.len()]
+            },
+            apps: self.config.apps,
+            sources: self.config.sources,
+            from: 0.,
+            to: seconds as f64,
+            length: seconds as f64,
+            fps: fps as u32,
+        };
+        clip.render(&data, None, skip as f64 / fps as f64, &dest, job)?;
+        staging.0 = None;
+        Ok(dest)
+    }
+}
+struct Staging(Option<PathBuf>);
+struct PartialFile(PathBuf);
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+#[derive(Default, Clone)]
+pub struct Job {
+    pub cancel: Arc<AtomicBool>,
+    pub percent: Arc<AtomicUsize>,
+}
+impl Job {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancel.load(Relaxed), "Cancelled");
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Clip {
+    #[serde(default)]
+    pub title: String,
+    pub sources: Vec<Source>,
+    pub gain: Vec<u32>,
+    pub apps: bool,
+    pub from: f64,
+    pub to: f64,
+    pub length: f64,
+    pub fps: u32,
+}
+impl Clip {
+    pub fn render(
+        &self,
+        data: &Path,
+        input: Option<&Path>,
+        offset: f64,
+        dest: &Path,
+        job: &Job,
+    ) -> Result<()> {
+        let length = self.to - self.from;
+        ensure!(
+            self.from >= 0. && self.to <= self.length && length >= 1. / self.fps as f64,
+            "Invalid trim range"
+        );
+        let mut cmd = tool("ffmpeg")?;
+        cmd.current_dir(data)
+            .args(["-nostats", "-progress", "pipe:1"]);
+        if let Some(path) = input {
+            cmd.arg("-i").arg(path);
+        } else {
+            cmd.args(["-f", "concat", "-safe", "0", "-i", "input.txt"]);
+        }
+        let mut graph = String::new();
+        let mut labels = String::new();
+        let mut n = 0;
+        for (i, source) in self.sources.iter().enumerate() {
+            if !source.included(self.apps) {
+                continue;
+            }
+            n += 1;
+            cmd.arg("-i").arg(format!("{i}.flac"));
+            graph += &format!(
+                "[{n}:a]atrim=start={},asetpts=PTS-STARTPTS,volume={}[a{n}];",
+                self.from,
+                self.gain[i] as f64 / 100.
+            );
+            labels += &format!("[a{n}]");
+        }
+        if n == 0 {
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+            ]);
+        } else {
+            graph += &format!("{labels}amix=inputs={n}:normalize=0,alimiter=latency=1[m]");
+            cmd.args(["-map", "0:v", "-map", "[m]"]);
+        }
+        let start = offset + self.from;
+        if start == 0. {
+            cmd.args(["-c:v", "copy"]);
+        } else {
+            cmd.args([
+                "-vf",
+                &format!("trim=start={start},setpts=PTS-STARTPTS"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "17",
+                "-threads:v",
+                "3",
+            ]);
+        }
+        if n > 0 {
+            cmd.args(["-filter_complex", &graph]);
+        }
+        let tmp = dest.with_extension("partial.mp4");
+        ensure!(
+            !tmp.exists(),
+            "An unfinished export exists at {}",
+            tmp.display()
+        );
+        let _cleanup = PartialFile(tmp.clone());
+        let mut child = cmd
+            .args([
+                "-t",
+                &length.to_string(),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(File::create(data.join("render.log"))?))
+            .spawn()?;
+        if let Some(out) = child.stdout.take() {
+            let progress = job.percent.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(t) = line
+                        .strip_prefix("out_time_us=")
+                        .and_then(|v| v.parse::<f64>().ok())
+                    {
+                        progress.store((t / 10000. / length).min(100.) as usize, Relaxed);
+                    }
+                }
+            });
+        }
+        let status = loop {
+            if job.cancel.load(Relaxed) {
+                let _ = child.kill();
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        if !status.success() || job.cancel.load(Relaxed) {
+            let _ = fs::remove_file(tmp);
+            job.check()?;
+            bail!(
+                "Export failed. {}",
+                fs::read_to_string(data.join("render.log"))?
+            )
+        }
+        if input.is_none() {
+            json(&data.join("clip.json"), self)?;
+            fs::remove_file(data.join("input.txt"))?;
+        }
+        fs::rename(tmp, dest)?;
+        Ok(())
+    }
+}
+
+fn prune(parts: &mut VecDeque<Arc<Part>>, bytes: &mut u64, limit: usize, budget: u64) {
+    while *bytes > budget || parts.len() > limit {
+        let Some(part) = parts.pop_front() else { break };
+        *bytes -= part.bytes;
+    }
+}
+
+#[test]
+fn five_minute_cache_releases_video_and_audio_but_preserves_pending_save() {
+    let dir = std::env::temp_dir().join(format!("echo-roll-{}", id()));
+    fs::create_dir(&dir).unwrap();
+    let session = Arc::new(SessionDir(dir.clone()));
+    let mut parts = VecDeque::new();
+    for i in 0..302 {
+        let part = Part {
+            _session: session.clone(),
+            path: dir.join(format!("{i}.ts")),
+            bytes: 10,
+            count: 1,
+        };
+        if i < 3 {
+            fs::write(&part.path, b"frame").unwrap();
+            fs::write(part.pcm(0), b"audio").unwrap();
+        }
+        parts.push_back(Arc::new(part));
+    }
+    let held = parts[0].clone();
+    let mut bytes = 3020;
+    prune(&mut parts, &mut bytes, 300, 2 << 30);
+    assert_eq!((parts.len(), bytes), (300, 3000));
+    assert!(held.path.exists() && held.pcm(0).exists());
+    assert!(!dir.join("1.ts").exists() && !dir.join("1-0.pcm").exists());
+    prune(&mut parts, &mut bytes, 300, 2990);
+    assert!(!dir.join("2.ts").exists());
+    drop(parts);
+    drop(session);
+    assert!(held.path.exists());
+    drop(held);
+    assert!(!dir.exists());
+}
+
+#[test]
+#[ignore = "requires packaged ffmpeg.exe"]
+fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
+    let dir = std::env::current_dir()?
+        .join("target")
+        .join(format!("synthetic-{}", id()));
+    fs::create_dir(&dir)?;
+    let mut recorder = Recorder {
+        session: Arc::new(SessionDir(dir.clone())),
+        child: tool("ffmpeg")?
+            .current_dir(&dir)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x72:rate=2:duration=330",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "2",
+                "-bf",
+                "0",
+                "-sc_threshold",
+                "0",
+                "-f",
+                "segment",
+                "-segment_time",
+                "1",
+                "-reset_timestamps",
+                "1",
+                "%d.ts",
+            ])
+            .spawn()?,
+        state: Session::default(),
+        nv: false,
+        listeners: vec![],
+        parts: VecDeque::new(),
+        next: 0,
+        bytes: 0,
+        started: audio::clock(),
+        last_segment: audio::clock(),
+        diagnostics: None,
+    };
+    let config = Settings::default();
+    assert!(recorder.child.wait()?.success());
+    recorder.collect_segments(&config)?;
+    assert_eq!(recorder.next, 329);
+    assert_eq!(recorder.available(), 300);
+    assert!(!dir.join("0.ts").exists());
+    assert!(dir.join("329.ts").exists());
+    drop(recorder);
+    assert!(!dir.exists());
+    Ok(())
+}
+
+fn read_diagnostics(
+    stderr: impl std::io::Read,
+    epoch: &std::sync::atomic::AtomicU64,
+) -> VecDeque<String> {
+    let mut lines = VecDeque::new();
+    for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&bytes);
+        if line.contains("[Eval @") {
+            let _ = epoch.compare_exchange(0, audio::clock().to_bits(), Release, Relaxed);
+        } else if !line.trim().is_empty() {
+            if lines.len() == 24 {
+                lines.pop_front();
+            }
+            lines.push_back(line.trim().chars().take(512).collect());
+        }
+    }
+    lines
+}
+
+#[test]
+fn diagnostics_keep_draining_past_old_warning_limit() {
+    let output = "warning\n".repeat(10001) + "last error\n";
+    let lines = read_diagnostics(output.as_bytes(), &Default::default());
+    assert_eq!(lines.len(), 24);
+    assert_eq!(lines.back().unwrap(), "last error");
+}
+
+#[test]
+#[ignore = "uses packaged FFmpeg with generated input"]
+fn capture_failure_modes() -> Result<()> {
+    for exit in [true, false] {
+        let dir = std::env::current_dir()?
+            .join("target")
+            .join(format!("failure-{}", id()));
+        fs::create_dir(&dir)?;
+        let mut cmd = tool("ffmpeg")?;
+        if exit {
+            cmd.arg("-intentionally-invalid-option");
+        } else {
+            cmd.args([
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:duration=30",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        let mut child = cmd.stderr(Stdio::piped()).spawn()?;
+        let stderr = child.stderr.take().unwrap();
+        let mut recorder = Recorder {
+            session: Arc::new(SessionDir(dir.clone())),
+            child,
+            state: Session::default(),
+            nv: false,
+            listeners: vec![],
+            parts: VecDeque::new(),
+            next: 0,
+            bytes: 0,
+            started: audio::clock() - 15.,
+            last_segment: audio::clock() - 15.,
+            diagnostics: Some(thread::spawn(move || {
+                read_diagnostics(stderr, &Default::default())
+            })),
+        };
+        let c = Settings::default();
+        if exit {
+            recorder.child.wait()?;
+            assert!(
+                recorder
+                    .tick(&c)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("FFmpeg exited")
+            );
+            assert!(
+                recorder
+                    .failure_report()
+                    .contains("intentionally-invalid-option")
+            );
+        } else {
+            // A delayed UI timer must collect completed footage before checking the timeout.
+            fs::write(dir.join("0.ts"), b"segment")?;
+            fs::write(dir.join("1.ts"), b"current")?;
+            recorder.tick(&c)?;
+            assert_eq!(recorder.available(), 1);
+            recorder.last_segment -= 10.22;
+            recorder.tick(&c)?;
+            assert_eq!(recorder.available(), 1);
+            fs::write(dir.join("2.ts"), b"resumed")?;
+            recorder.tick(&c)?;
+            assert_eq!(recorder.available(), 2);
+            assert!(recorder.idle_seconds() < 10.);
+            recorder.last_segment -= 31.;
+            assert!(
+                recorder
+                    .tick(&c)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no complete segment")
+            );
+            assert!(recorder.failure_report().contains("completed=2"));
+        }
+    }
+    Ok(())
+}
