@@ -1,0 +1,54 @@
+name: Windows release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Test and package
+        shell: pwsh
+        run: |
+          cargo test --release --locked --features native-ui-tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./Build.ps1
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" ProjectEcho.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Publish Windows downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "ProjectEcho for Windows · Build $GITHUB_RUN_NUMBER" \
+            --notes "Windows 11 x64. Exit ProjectEcho before updating. Installer is unsigned." \
+            ProjectEcho-Setup.exe ProjectEcho-Windows-x64.zip

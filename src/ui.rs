@@ -20,7 +20,49 @@ use windows_sys::Win32::{
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-fn displays() -> Vec<(String, usize)> {
+fn displays() -> Vec<(String, usize, String)> {
+    let names = crate::desktop::monitors();
+    resolve_displays(handles(), &names)
+}
+
+fn resolve_displays(
+    handles: Vec<(String, usize)>,
+    names: &std::collections::HashMap<String, (String, String)>,
+) -> Vec<(String, usize, String)> {
+    handles
+        .into_iter()
+        .filter_map(|(source, h)| {
+            let (key, label) = names.get(&source)?;
+            Some((key.clone(), h, label.clone()))
+        })
+        .collect()
+}
+
+#[test]
+fn monitor_renumbering() {
+    let names = std::collections::HashMap::from([
+        ("1".into(), ("secondary".into(), "Same model".into())),
+        ("2".into(), ("main".into(), "Same model".into())),
+    ]);
+    let find = |handles| {
+        resolve_displays(handles, &names)
+            .into_iter()
+            .find(|(id, _, _)| id == "main")
+            .map(|(_, h, _)| h)
+    };
+    assert_eq!(find(vec![("1".into(), 11)]), None);
+    assert_eq!(find(vec![("1".into(), 11), ("2".into(), 22)]), Some(22));
+}
+
+#[test]
+#[ignore = "requires an interactive desktop"]
+fn connected_displays() {
+    let list = displays();
+    assert!(!list.is_empty());
+    println!("{list:?}");
+}
+
+fn handles() -> Vec<(String, usize)> {
     unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, p: LPARAM) -> i32 {
         unsafe {
             let mut info = MONITORINFOEXW::default();
@@ -34,7 +76,7 @@ fn displays() -> Vec<(String, usize)> {
             1
         }
     }
-    let mut list = Vec::new();
+    let mut list: Vec<(String, usize)> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
             null_mut(),
@@ -58,7 +100,7 @@ fn smoke() -> Result<()> {
         ],
         ..Settings::default()
     };
-    let mut r = Recorder::start(&dir, &c, displays()[0].1, true)?;
+    let mut r = Recorder::start(&dir, &c, displays()[0].1, true, false)?;
     let mut shot = None;
     for _ in 0..100 {
         thread::sleep(Duration::from_millis(100));
@@ -354,6 +396,7 @@ fn startup(enable: bool) -> Result<()> {
 }
 use serde_json::{Value, json};
 use std::sync::mpsc;
+mod gpu_memory;
 mod metrics;
 mod native;
 mod player;
@@ -393,6 +436,7 @@ struct App {
     sleeping: bool,
     rec: Option<Recorder>,
     nv: bool,
+    native_failures: u8,
     stalled_since: Option<f64>,
     retries: StallRetries,
     display: usize,
@@ -435,10 +479,14 @@ fn capture_info(c: &Settings, nv: bool) -> String {
     } else {
         format!("{} MiB", free >> 20)
     };
-    let connected = displays().iter().any(|(name, _)| name == &c.monitor);
+    let connected = displays().iter().any(|(name, _, _)| name == &c.monitor);
     format!(
         "{} monitor={} connected={connected} {}p {}fps {}Mbps window={}min cache={} free={space}",
-        if nv { "NVENC" } else { "Media Foundation" },
+        if nv {
+            "FFmpeg preference=NVENC"
+        } else {
+            "FFmpeg preference=MF"
+        },
         c.monitor,
         c.height,
         c.fps,
@@ -506,6 +554,7 @@ impl App {
         self.binding = false;
         self.fullscreen(false);
         self.main.close();
+        self.metrics = Default::default();
     }
 
     fn open(&mut self, page: &str) -> Result<()> {
@@ -521,16 +570,17 @@ impl App {
         let mut outputs = vec!["Default output".to_string()];
         outputs.extend(audio::names(wasapi::Direction::Render).unwrap_or_default());
         let inputs = audio::names(wasapi::Direction::Capture).unwrap_or_default();
-        let names = crate::desktop::monitors();
-        let monitors: Vec<_> = displays()
-            .into_iter()
+        let available = displays();
+        let monitors: Vec<_> = available
+            .iter()
             .enumerate()
-            .map(|(i, (key, _))| {
-                let label = names
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Monitor {}", i + 1));
-                let label = if names.values().filter(|s| **s == label).count() > 1 {
+            .map(|(i, (key, _, name))| {
+                let label = if name.is_empty() {
+                    format!("Monitor {}", i + 1)
+                } else {
+                    name.clone()
+                };
+                let label = if available.iter().filter(|(_, _, s)| s == name).count() > 1 {
                     format!("{label} ({})", i + 1)
                 } else {
                     label
@@ -668,12 +718,16 @@ impl App {
         }
         let moved = self.c.cache_dir().ok().as_ref() != Some(&cache);
         let restart = moved
+            || self.c.native_capture != c.native_capture
+            || self.c.capture_border != c.capture_border
             || self.c.monitor != c.monitor
             || self.c.height != c.height
             || self.c.rate != c.rate
             || self.c.fps != c.fps
             || self.c.sources != c.sources;
         if restart {
+            self.native_failures = 0;
+            self.nv = false;
             self.reset();
             self.paused = false;
         }
@@ -821,17 +875,22 @@ impl App {
         }
         if !self.paused && !self.locked && !self.sleeping {
             if self.rec.is_none()
-                && let Some((_, h)) = displays().into_iter().find(|(s, _)| s == &self.c.monitor)
+                && let Some((_, h, _)) = displays()
+                    .into_iter()
+                    .find(|(s, _, _)| s == &self.c.monitor)
             {
                 self.display = h;
                 self.paused = true;
-                let recorder = Recorder::start(&self.c.cache_dir()?, &self.c, h, self.nv)
+                let native = self.c.native_capture && self.native_failures < 2;
+                let cache = self.c.cache_dir()?;
+                let recorder = Recorder::start(&cache, &self.c, h, self.nv, native)
                     .map_err(|e| capture_error(&self.base, e, &capture_info(&self.c, self.nv)))?;
                 let _ = trace(
                     &self.base,
                     &format!(
-                        "START pid={} {}",
+                        "START pid={} backend={} {}",
                         recorder.process().id(),
+                        recorder.backend(),
                         capture_info(&self.c, self.nv)
                     ),
                 );
@@ -840,10 +899,22 @@ impl App {
             }
             if let Some(r) = &mut self.rec {
                 if let Err(err) = r.tick(&self.c) {
-                    let fallback = !r.nv && r.next == 0;
-                    let retry =
-                        !fallback && err.is::<CaptureStall>() && self.retries.allow(audio::clock());
-                    let details = format!("{} {}", capture_info(&self.c, r.nv), r.failure_report());
+                    let recovering =
+                        r.native && (err.is::<CaptureStall>() || err.is::<WorkerExit>());
+                    let fallback = !r.native
+                        && !r.nv
+                        && r.next == 0
+                        && err.root_cause().downcast_ref::<std::io::Error>().is_none();
+                    let retry = !r.native
+                        && !fallback
+                        && err.is::<CaptureStall>()
+                        && self.retries.allow(audio::clock());
+                    let details = format!(
+                        "{} {} {}",
+                        r.backend(),
+                        capture_info(&self.c, r.nv),
+                        r.failure_report()
+                    );
                     let pending = self.shot.is_some();
                     self.reset();
                     if pending {
@@ -851,6 +922,18 @@ impl App {
                             "Replay interrupted",
                             "Capture stopped before the selected replay was ready.",
                         );
+                    }
+                    if recovering {
+                        self.native_failures += 1;
+                        let msg = if self.native_failures == 1 {
+                            "Retrying native capture"
+                        } else {
+                            self.nv = false;
+                            "Switching to FFmpeg"
+                        };
+                        let _ = trace(&self.base, &format!("{msg} after {err:#} | {details}"));
+                        self.main.window.notify(msg, "Replay history will refill.");
+                        return Ok(());
                     }
                     if fallback || retry {
                         let action = if fallback {
@@ -872,6 +955,10 @@ impl App {
                     }
                     self.paused = true;
                     return Err(capture_error(&self.base, err, &details));
+                }
+                if r.next >= 300 && self.native_failures == 1 && r.native {
+                    let _ = trace(&self.base, "Native capture stable for five minutes");
+                    self.native_failures = 0;
                 }
                 let idle = r.idle_seconds();
                 if idle >= 10. {
@@ -934,7 +1021,7 @@ impl App {
                 self.game = game(&mut self.detector, &self.c, self.display);
             }
             let metrics = self.metrics.sample(r, &self.c.cache_dir()?);
-            self.main.send("status",json!({"state":state,"game":self.game,"seconds":seconds,"encoder":r.map(|r|if r.nv{"NVENC"}else{"Media Foundation"}),"live":r.map_or(0,|r|r.state.live.load(Relaxed)),"metrics":metrics}));
+            self.main.send("status",json!({"state":state,"game":self.game,"seconds":seconds,"encoder":r.map(Recorder::backend),"live":r.map_or(0,|r|r.state.live.load(Relaxed)),"metrics":metrics}));
         }
         Ok(())
     }
@@ -1099,6 +1186,7 @@ impl App {
                     self.open("settings")?
                 } else {
                     self.paused = !self.paused;
+                    self.native_failures = 0;
                     self.retries.0.clear();
                     let _ = trace(&self.base, if self.paused { "Paused" } else { "Resumed" });
                     self.reset();
@@ -1268,11 +1356,16 @@ fn launch() -> Result<()> {
 
         let config = base.join("settings.json");
         let first = !config.exists();
-        let c: Settings = if first {
+        let mut c: Settings = if first {
             Settings::default()
         } else {
             serde_json::from_slice(&fs::read(config)?)?
         };
+        // A legacy GDI number can point to an unrelated screen after reboot.
+        let first = first || c.monitor.starts_with(r"\\.\DISPLAY");
+        if first {
+            c.monitor.clear();
+        }
         clean_abandoned(&c.cache_dir()?);
         let (tx, rx) = mpsc::channel();
         let mut app = App {
@@ -1290,6 +1383,7 @@ fn launch() -> Result<()> {
             sleeping: false,
             rec: None,
             nv: false,
+            native_failures: 0,
             stalled_since: None,
             retries: StallRetries::default(),
             display: 0,
@@ -1411,4 +1505,15 @@ fn repeated_stalls_have_a_rolling_retry_limit() {
     assert!(!retries.allow(90.));
     assert!(retries.allow(330.));
     assert!(!retries.allow(331.));
+}
+
+#[cfg(test)]
+pub(crate) fn test_metrics(r: &Recorder) -> Result<()> {
+    let v = Metrics::default().sample(Some(r), &std::env::current_dir()?);
+    println!("Native test metrics: {v}");
+    ensure!(
+        v["vram"].as_u64().unwrap_or_default() > 0,
+        "GPU counter unavailable"
+    );
+    Ok(())
 }

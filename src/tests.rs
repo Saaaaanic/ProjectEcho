@@ -39,3 +39,15 @@ fn cancelling_one_export_only_affects_its_worker() {
     assert!(worker.cancel.load(Ordering::Relaxed));
     assert!(!Job::default().cancel.load(Ordering::Relaxed));
 }
+
+#[test]
+fn old_settings_keep_the_existing_recorder() -> anyhow::Result<()> {
+    let mut old = serde_json::to_value(Settings::default())?;
+    old.as_object_mut().unwrap().remove("native_capture");
+    let mut loaded: Settings = serde_json::from_value(old)?;
+    assert!(!loaded.native_capture);
+    loaded.native_capture = true;
+    let saved: Settings = serde_json::from_value(serde_json::to_value(loaded)?)?;
+    assert!(saved.native_capture);
+    Ok(())
+}

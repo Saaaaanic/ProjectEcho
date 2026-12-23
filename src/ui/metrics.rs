@@ -4,6 +4,7 @@ use windows_sys::Win32::System::ProcessStatus::*;
 #[derive(Default)]
 pub(super) struct Metrics {
     previous: Option<CpuSample>,
+    gpu: std::sync::OnceLock<Option<gpu_memory::Query>>,
 }
 #[derive(Clone, Copy)]
 struct CpuSample {
@@ -33,18 +34,20 @@ impl Metrics {
         unsafe {
             let mut ram = 0;
             let mut private = 0;
+            let mut resident = 0;
             let mut process = 0;
             let mut memory_ok = true;
             let mut times_ok = true;
             for h in
                 std::iter::once(GetCurrentProcess()).chain(rec.map(|r| r.process().as_raw_handle()))
             {
-                let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+                let mut info = PROCESS_MEMORY_COUNTERS_EX2::default();
                 // Windows selects the extended counters from the supplied buffer size.
                 memory_ok &=
                     GetProcessMemoryInfo(h, (&raw mut info).cast(), size_of_val(&info) as _) != 0;
                 ram += info.WorkingSetSize;
                 private += info.PrivateUsage;
+                resident += info.PrivateWorkingSetSize;
                 let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
                 times_ok &= GetProcessTimes(h, &mut start, &mut end, &mut kernel, &mut user) != 0;
                 process += ticks(kernel) + ticks(user);
@@ -75,7 +78,14 @@ impl Metrics {
                 ) != 0)
                     .then_some(free)
             });
+            let gpu = self
+                .gpu
+                .get_or_init(gpu_memory::Query::open)
+                .as_ref()
+                .and_then(|q| q.sample(rec.map(|r| r.process().id())));
             json!({
+                "vram":gpu.map(|m|m[0]),"sharedGpu":gpu.map(|m|m[1]),"resident":memory_ok.then_some(resident),
+                "repeats":rec.filter(|r|r.native).map(|r|r.repeats.load(Relaxed)),
                 "cpu":cpu,"systemCpu":system_cpu,
                 "memory":memory_ok.then_some(ram),"private":memory_ok.then_some(private),
                 "ramUsed":bytes(sys.PhysicalTotal.saturating_sub(sys.PhysicalAvailable)),

@@ -5,11 +5,42 @@ ProjectEcho is an instant replay app for Windows 11 built in Rust. It runs in th
 - Customize the shortcut, monitor, resolution, frame rate, bitrate, and replay window (up to 10 minutes).
 - Capture PC audio, microphones, and selected apps on separate tracks.
 - Browse clips by game, trim footage, adjust audio levels, and export an MP4.
-- Monitor CPU, RAM, committed memory, and cache space from the dashboard.
+- Monitor CPU, RAM, committed memory, GPU memory and cache space from the dashboard.
 
-The desktop interface and replay overlay use Rust, egui and Direct3D 11. FFmpeg handles capture, decoding and export. The windowed editor uses a 960×540 preview at up to 30 FPS. Fullscreen decodes the original frames at the recorded resolution and targets the recorded frame rate. Exports retain the original resolution and frame rate.
+The desktop interface and replay overlay use Rust, egui and Direct3D 11. The windowed editor targets 960×540 at up to 30 FPS. Fullscreen reads the original resolution and targets the recorded frame rate.
+
+## Native NVIDIA trial in 0.6.0
+
+Enable **Settings → Recording → Native NVIDIA recorder** to try the Rust worker on an SDR display connected to an NVIDIA GPU. Changing the engine clears unsaved history. Existing installations keep their previous recorder until you enable the trial. Check the Overview for **Native NVENC**.
+
+- Windows Graphics Capture supplies two GPU surfaces. Direct3D 11 scales and converts to a pool of four NV12 textures registered with the NVIDIA driver. The capture path reads only compressed video back to system memory.
+- The tray app and isolated worker both appear as ProjectEcho in Task Manager. The recorder counters combine them. Repeats include static desktop frames. They do not measure game frame drops.
+- The cache holds one-second H.264 segments and separate 48 kHz stereo PCM tracks. History is capped at 2 GiB with another 2 GiB allowance for a pending save. At 30 Mbps, ten minutes of video alone exceeds 2 GiB. Lower the bitrate for more history.
+- Native saves encode FLAC sidecars in Rust. For a cut between keyframes, the worker can rebuild just the opening fraction of a second and copy the rest after checking H.264 headers. Windows Media Foundation writes H.264/AAC MP4 files and handles playback and exports. The editor still transfers decoded pixels through system memory.
+- Capture retries once before switching to FFmpeg on repeated native failures. See **Settings → General → Open log** for the selected backend and reason. FFmpeg remains bundled for capture on other GPUs, unsupported cuts, legacy media and recovery. No NVIDIA SDK installation is required.
+
+## Measuring a trial
+
+With the installed app recording, hide the library and run the following in PowerShell from the checkout. The script samples process and GPU counters without opening recordings. It stops if the capture worker changes.
+
+```powershell
+./Measure-Recorder.ps1 -Seconds 120 -Interval 3 -Csv target/recorder.csv
+```
+
+Use a new CSV name on each run. Compare matched monitor, resolution, frame rate, bitrate, audio sources and scene. Collect tray, playback and export runs separately. The script cannot measure game frame pacing or A/V sync.
+
+For the generated NVIDIA integration test, build the release first. It uses a synthetic gradient, test audio and the bundled FFmpeg binary as an independent decoder. It never requests a desktop or microphone stream.
+
+```powershell
+cargo test --release --locked
+cargo test --release --locked native_replay_join -- --ignored --nocapture
+```
 
 ## Getting started
+
+Download the [Windows installer](https://github.com/Saaaaanic/ProjectEcho/releases/latest/download/ProjectEcho-Setup.exe) or [portable ZIP](https://github.com/Saaaaanic/ProjectEcho/releases/latest/download/ProjectEcho-Windows-x64.zip). Every successful main build publishes both through GitHub Actions. Exit ProjectEcho before updating. Builds are unsigned.
+
+Save your display in Settings → Recording. Older versions used temporary display numbers, so confirm your monitor once after upgrading. ProjectEcho remembers the Windows device path and waits if the display is offline. Changing ports or drivers may require selecting it again.
 
 You'll need Windows 11 x64 and a Direct3D 11 GPU with supported hardware H.264 encoding.
 

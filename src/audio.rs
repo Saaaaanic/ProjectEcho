@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Seek, SeekFrom, Write},
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc,
@@ -170,10 +170,18 @@ impl Session {
         let mut data = vec![0; BYTES];
         let mut last_check = clock();
         let mut timeline = PacketClock::default();
-        let mut current: Option<(usize, File)> = None;
+        let mut current: Option<(usize, usize, BufWriter<File>)> = None;
         self.live.fetch_or(1 << index, Relaxed);
         while !self.stop.load(Relaxed) {
             let _ = event.wait_for_event(100);
+            // Flush before the next video segment can become eligible for a save,
+            // even if the device stops returning audio packets.
+            if let Some((sec, _, writer)) = &mut current
+                && self.elapsed() >= (*sec + 1) as f64
+            {
+                writer.flush()?;
+                current = None;
+            }
             if clock() - last_check > 2. {
                 if let Some(id) = pid
                     && !processes().iter().any(|(p, _)| *p == id)
@@ -198,24 +206,33 @@ impl Session {
                 let measured = ((t - f64::from_bits(epoch)) * 48000.).round() as i64;
                 let start = timeline.place(measured, frames, info.flags.data_discontinuity);
                 if info.flags.silent {
+                    if let Some((_, _, writer)) = &mut current {
+                        writer.flush()?;
+                    }
                     continue;
                 }
                 let mut offset = (-start).max(0) as usize;
                 while offset < frames as usize {
                     let pos = (start + offset as i64) as usize * 4;
                     let sec = pos / BYTES;
-                    if current.as_ref().is_none_or(|(n, _)| *n != sec) {
+                    if current.as_ref().is_none_or(|(n, _, _)| *n != sec) {
+                        if let Some((_, _, mut writer)) = current.take() {
+                            writer.flush()?;
+                        }
                         let file = File::options()
                             .create(true)
                             .truncate(false)
                             .write(true)
                             .open(root.join(format!("{sec}-{index}.pcm")))?;
                         file.set_len(BYTES as u64)?;
-                        current = Some((sec, file));
+                        current = Some((sec, 0, BufWriter::with_capacity(16 * 1024, file)));
                     }
                     let count = (BYTES - pos % BYTES).min((frames as usize - offset) * 4);
-                    if let Some((_, file)) = &mut current {
-                        file.seek(SeekFrom::Start((pos % BYTES) as u64))?;
+                    if let Some((_, next, file)) = &mut current {
+                        if pos % BYTES != *next {
+                            file.seek(SeekFrom::Start((pos % BYTES) as u64))?;
+                        }
+                        *next = pos % BYTES + count;
                         file.write_all(&data[offset * 4..offset * 4 + count])?;
                     }
                     offset += count / 4;

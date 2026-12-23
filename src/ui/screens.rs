@@ -337,7 +337,7 @@ impl Screen {
                 self.reset();
             }
             "status" => {
-                for (i, k) in ["cpu", "memory", "private", "ramUsed", "commitUsed", "free"]
+                for (i, k) in ["cpu", "memory", "vram", "ramUsed", "commitUsed", "free"]
                     .iter()
                     .enumerate()
                 {
@@ -754,7 +754,7 @@ impl Screen {
         let items = [
             ("Recorder CPU", "cpu", '\u{e9d9}'),
             ("Recorder RAM", "memory", '\u{e950}'),
-            ("Recorder virtual memory", "private", '\u{e81e}'),
+            ("Recorder VRAM", "vram", '\u{e81e}'),
             ("System RAM", "ramUsed", '\u{e950}'),
             ("System virtual memory", "commitUsed", '\u{e81e}'),
             ("Cache drive free", "free", '\u{eda2}'),
@@ -776,8 +776,19 @@ impl Screen {
                     };
                     let detail = match i {
                         0 => format!("System {}", fmt(m["systemCpu"].as_f64(), true)),
-                        1 => "Working set".into(),
-                        2 => "Private commit".into(),
+                        1 => format!(
+                            "Private RAM {}  ·  Commit {}",
+                            fmt(m["resident"].as_f64(), false),
+                            fmt(m["private"].as_f64(), false)
+                        ),
+                        2 => format!(
+                            "Shared GPU {}{}",
+                            fmt(m["sharedGpu"].as_f64(), false),
+                            m["repeats"]
+                                .as_u64()
+                                .map(|n| format!("  ·  {n} repeats"))
+                                .unwrap_or_default()
+                        ),
                         3 | 4 => match (number, limit) {
                             (Some(v), Some(l)) if l > 0. => {
                                 format!("of {}  ·  {:.1}%", size(l), v / l * 100.)
@@ -1230,6 +1241,22 @@ impl Screen {
                             }
                         });
                 });
+                field(
+                    ui,
+                    "Native NVIDIA recorder",
+                    "Experimental SDR capture. Falls back to FFmpeg if unavailable.",
+                    |ui| {
+                        ui.add(check(&mut d.native_capture, "Enabled"));
+                    },
+                );
+                field(
+                    ui,
+                    "Show capture border",
+                    "Windows may still require the yellow outline.",
+                    |ui| {
+                        ui.add(check(&mut d.capture_border, "Enabled"));
+                    },
+                );
                 field(ui, "Resolution", "Output video height.", |ui| {
                     ComboBox::from_id_salt("height")
                         .selected_text(format!("{}p", d.height))

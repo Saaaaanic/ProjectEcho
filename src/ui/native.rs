@@ -542,7 +542,7 @@ fn native_screens() -> Result<()> {
             };
             let mut host = Host::new(w.0, files.clone(), tx.clone(), overlay)?;
             host.screen.receive("config",json!({"config":settings,"monitors":[{"key":"Monitor","label":"Display"}],"inputs":["Test microphone"],"outputs":["Default output"]}));
-            host.screen.receive("status",json!({"game":"Desktop","state":"Recording","encoder":"NVENC","live":3,"seconds":197,"metrics":{"memory":153000000,"cpu":1.2,"systemCpu":23.1,"private":290000000,"free":120000000000u64,"replay":611000000,"ramUsed":12200000000u64,"ramTotal":25600000000u64,"commitUsed":16000000000u64,"commitLimit":31000000000u64}}));
+            host.screen.receive("status",json!({"game":"Desktop","state":"Recording","encoder":"Native NVENC","live":3,"seconds":197,"metrics":{"vram":154000000,"sharedGpu":44500000,"repeats":111,"resident":58000000,"memory":153000000,"cpu":1.2,"systemCpu":23.1,"private":290000000,"free":120000000000u64,"replay":611000000,"ramUsed":12200000000u64,"ramTotal":25600000000u64,"commitUsed":16000000000u64,"commitLimit":31000000000u64}}));
             host.screen.receive("clips",json!([{"game":"Desktop","key":0,"date":1,"bytes":1234567,"clip":{"title":"Test capture","length":2.0,"fps":30,"from":0.0,"to":2.0,"sources":settings.sources,"gain":settings.gain,"apps":false}}]));
             if overlay {
                 host.screen.receive(

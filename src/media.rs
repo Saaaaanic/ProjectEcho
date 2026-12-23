@@ -64,6 +64,10 @@ pub fn json(path: &Path, obj: &impl Serialize) -> Result<()> {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
+    pub native_capture: bool,
+    #[serde(default)]
+    pub capture_border: bool,
+    #[serde(default)]
     pub cache_folder: Option<PathBuf>,
     #[serde(default)]
     pub gain: Vec<u32>,
@@ -83,6 +87,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            native_capture: false,
+            capture_border: false,
             cache_folder: None,
             monitor: String::new(),
             gain: vec![100],
@@ -183,16 +189,26 @@ impl std::fmt::Display for CaptureStall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "FFmpeg is running but produced no complete segment for {:.1} seconds",
+            "Recorder is running but produced no complete segment for {:.1} seconds",
             self.0
         )
     }
 }
 impl std::error::Error for CaptureStall {}
 
+#[derive(Debug)]
+pub struct WorkerExit(pub std::process::ExitStatus);
+impl std::fmt::Display for WorkerExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Native worker exited ({})", self.0)
+    }
+}
+impl std::error::Error for WorkerExit {}
 pub struct Recorder {
     pub state: Session,
     pub nv: bool,
+    pub native: bool,
+    pub repeats: Arc<AtomicUsize>,
     session: Arc<SessionDir>,
     child: Child,
     listeners: Vec<thread::JoinHandle<()>>,
@@ -214,13 +230,28 @@ impl Drop for Recorder {
     }
 }
 impl Recorder {
+    pub fn backend(&self) -> &'static str {
+        if self.native {
+            "Native NVENC"
+        } else if self.nv {
+            "FFmpeg NVENC"
+        } else {
+            "FFmpeg Media Foundation"
+        }
+    }
     pub fn replay_bytes(&self) -> u64 {
         self.bytes
     }
     pub fn process(&self) -> &Child {
         &self.child
     }
-    pub fn start(base: &Path, c: &Settings, monitor: usize, nv: bool) -> Result<Self> {
+    pub fn start(
+        base: &Path,
+        c: &Settings,
+        monitor: usize,
+        nv: bool,
+        native: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(base).context("Replay folder unavailable. Check Storage settings")?;
         let root = base.join(format!("session-{}", id()));
         fs::create_dir(&root).context("Cannot write replay cache. Check Storage settings")?;
@@ -229,40 +260,59 @@ impl Recorder {
         let h = c.height;
         let w = h * 16 / 9;
         let fps = c.fps;
-        let convert = if nv {
-            String::new()
+        File::create_new(root.join("encoder.log")).context("Cannot create capture log marker")?;
+        let mut child = if native {
+            Command::new(std::env::current_exe()?)
+                .current_dir(&root)
+                .creation_flags(0x08000000)
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .args([
+                    "--native-worker",
+                    &monitor.to_string(),
+                    &h.to_string(),
+                    &fps.to_string(),
+                    &c.rate.to_string(),
+                    "0",
+                    &c.capture_border.to_string(),
+                ])
+                .spawn()
+                .context("Start native capture worker")?
         } else {
-            format!(",scale_d3d11={w}:{h}:nv12")
-        };
-        // Timestamp the first capture before encoder startup latency. Each GOP is one second.
-        let graph = format!(
-            "gfxcapture=hmonitor={monitor}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={fps},setpts='if(eq(N,0),print(PTS*TB,24)*0,PTS-STARTPTS)',fps={fps}{convert}"
-        );
-        let mut cmd = tool("ffmpeg")?;
-        cmd.current_dir(&root).args([
-            "-loglevel",
-            "warning",
-            "-init_hw_device",
-            "d3d11va",
-            "-filter_complex",
-            &graph,
-            "-c:v",
-        ]);
-        if nv {
-            cmd.args([
-                "h264_nvenc",
-                "-preset",
-                "p2",
-                "-tune",
-                "ll",
-                "-no-scenecut",
-                "1",
+            let convert = if nv {
+                String::new()
+            } else {
+                format!(",scale_d3d11={w}:{h}:nv12")
+            };
+            // Timestamp the first capture before encoder startup latency. Each GOP is one second.
+            let graph = format!(
+                "gfxcapture=hmonitor={monitor}:display_border={}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={fps},setpts='if(eq(N,0),print(PTS*TB,24)*0,PTS-STARTPTS)',fps={fps}{convert}",
+                c.capture_border
+            );
+            let mut cmd = tool("ffmpeg")?;
+            cmd.current_dir(&root).args([
+                "-loglevel",
+                "warning",
+                "-init_hw_device",
+                "d3d11va",
+                "-filter_complex",
+                &graph,
+                "-c:v",
             ]);
-        } else {
-            cmd.args(["h264_mf", "-hw_encoding", "1", "-rate_control", "cbr"]);
-        }
-        let mut child = cmd
-            .args([
+            if nv {
+                cmd.args([
+                    "h264_nvenc",
+                    "-preset",
+                    "p2",
+                    "-tune",
+                    "ll",
+                    "-no-scenecut",
+                    "1",
+                ]);
+            } else {
+                cmd.args(["h264_mf", "-hw_encoding", "1", "-rate_control", "cbr"]);
+            }
+            cmd.args([
                 "-b:v",
                 &format!("{}M", c.rate),
                 "-g",
@@ -281,13 +331,15 @@ impl Recorder {
             ])
             .stderr(Stdio::piped())
             .spawn()
-            .context("Install ffmpeg.exe alongside ProjectEcho")?;
+            .context("Install ffmpeg.exe alongside ProjectEcho")?
+        };
         let stderr = child.stderr.take().context("Missing capture diagnostics")?;
         let epoch = state.epoch.clone();
-        // A marker lets startup identify abandoned sessions. Keep FFmpeg's tail
+        // Keep the worker diagnostics
         // in memory so disk failures cannot erase the reason recording stopped.
-        let _ = File::create(root.join("encoder.log"));
-        let diagnostics = thread::spawn(move || read_diagnostics(stderr, &epoch));
+        let repeats = Arc::new(AtomicUsize::new(0));
+        let counter = repeats.clone();
+        let diagnostics = thread::spawn(move || read_diagnostics(stderr, &epoch, &counter));
         let listeners = c
             .sources
             .iter()
@@ -296,6 +348,8 @@ impl Recorder {
             .collect();
         Ok(Self {
             state,
+            native,
+            repeats,
             nv,
             session,
             child,
@@ -314,6 +368,12 @@ impl Recorder {
             .try_wait()
             .context("Cannot query capture process")?
         {
+            if self.native && status.code() == Some(3) {
+                bail!("Cannot write native segments. Check cache permissions and space")
+            }
+            if self.native {
+                return Err(WorkerExit(status).into());
+            }
             bail!("FFmpeg exited ({status})");
         }
         let previous = self.next;
@@ -361,7 +421,7 @@ impl Recorder {
             self.bytes
         );
         if lines.is_empty() {
-            report.push_str("\n  No FFmpeg warnings or errors");
+            report.push_str("\n  No encoder warnings or errors");
         }
         for line in lines {
             report.push_str("\n  ");
@@ -432,6 +492,7 @@ impl Recorder {
         let first = self.next - self.parts.len();
         ensure!(end / c.fps as usize > first, "Waiting for video");
         Ok(Snapshot {
+            native: self.native,
             parts: self.parts.clone(),
             first,
             end,
@@ -441,6 +502,7 @@ impl Recorder {
     }
 }
 pub struct Snapshot {
+    native: bool,
     parts: VecDeque<Arc<Part>>,
     first: usize,
     end: usize,
@@ -496,67 +558,74 @@ impl Snapshot {
         let data = folder.join(format!("Echo-{name}.echo"));
         fs::create_dir(&data)?;
         let mut staging = Staging(Some(data.clone()));
+        job.check()?;
         let parts: Vec<_> = self
             .parts
-            .iter()
+            .into_iter()
             .take(self.end.div_ceil(fps) - self.first)
             .skip(start / fps - self.first)
             .collect();
+        let leading = data.join("leading.ts");
+        let _scratch = PartialFile(leading.clone());
+        let smart = if self.native && skip > 0 && parts.len() > 1 {
+            let result = crate::engine::leading_group(
+                &parts[0].path,
+                &parts[1].path,
+                &leading,
+                &self.config,
+                skip,
+                job,
+            );
+            job.check()?;
+            if let Err(e) = &result {
+                eprintln!("Partial encode unavailable: {e:#}");
+            }
+            result.is_ok()
+        } else {
+            false
+        };
         let mut manifest = File::create(data.join("input.txt"))?;
-        for part in &parts {
-            let path = part
-                .path
+        for (i, part) in parts.iter().enumerate() {
+            let (path, duration) = if smart && i == 0 {
+                (&leading, 1. - skip as f64 / fps as f64)
+            } else {
+                (&part.path, 1.)
+            };
+            let path = path
                 .to_string_lossy()
                 .replace('\\', "/")
                 .replace('\'', "'\\''");
-            writeln!(manifest, "file '{path}'\nduration 1")?;
+            writeln!(manifest, "file '{path}'\nduration {duration:.9}")?;
         }
         drop(manifest);
         let mut samples = vec![0; audio::BYTES];
         for i in 0..self.config.sources.len() {
-            let mut cmd = tool("ffmpeg")?;
-            cmd.current_dir(&data).args([
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-i",
-                "pipe:0",
-                "-c:a",
-                "flac",
-                &format!("{i}.flac"),
-            ]);
-            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
-            let mut pipe = child.stdin.take().context("Audio input failed")?;
-            let result = (|| -> Result<()> {
-                let mut remaining = seconds * audio::BYTES;
-                let mut offset = skip * audio::BYTES / fps;
-                for part in &parts {
-                    job.check()?;
-                    match File::open(part.pcm(i)) {
-                        Ok(mut f) => {
-                            std::io::Read::read_exact(&mut f, &mut samples)?;
+            let mut cursor = 0;
+            let mut offset = audio::BYTES;
+            crate::tracks::encode(&data.join(format!("{i}.flac")), seconds, |mut dest| {
+                job.check()?;
+                while !dest.is_empty() {
+                    if offset == audio::BYTES {
+                        let part = parts.get(cursor).context("Incomplete audio history")?;
+                        match File::open(part.pcm(i)) {
+                            Ok(mut file) => std::io::Read::read_exact(&mut file, &mut samples)?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => samples.fill(0),
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => samples.fill(0),
-                        Err(e) => return Err(e.into()),
+                        offset = if cursor == 0 {
+                            skip * 48000 / fps * 4
+                        } else {
+                            0
+                        };
+                        cursor += 1;
                     }
-                    let size = remaining.min(samples.len() - offset);
-                    pipe.write_all(&samples[offset..offset + size])?;
-                    remaining -= size;
-                    offset = 0;
+                    let n = dest.len().min(samples.len() - offset);
+                    dest[..n].copy_from_slice(&samples[offset..offset + n]);
+                    dest = &mut dest[n..];
+                    offset += n;
                 }
-                ensure!(remaining == 0, "Incomplete audio history");
                 Ok(())
-            })();
-            drop(pipe);
-            let status = child.wait()?;
-            result?;
-            ensure!(
-                status.success(),
-                "Could not write source audio. Check free space"
-            );
+            })?;
         }
         let clip = Clip {
             title: String::new(),
@@ -572,7 +641,38 @@ impl Snapshot {
             length: seconds as f64,
             fps: fps as u32,
         };
-        clip.render(&data, None, skip as f64 / fps as f64, &dest, job)?;
+        let offset = if smart { 0. } else { skip as f64 / fps as f64 };
+        let mut native_saved = false;
+        if self.native && offset == 0. {
+            let tmp = dest.with_extension("partial.mp4");
+            ensure!(!tmp.exists() && !dest.exists(), "Clip already exists");
+            let _cleanup = PartialFile(tmp.clone());
+            let paths = parts.iter().enumerate().map(|(i, p)| {
+                if smart && i == 0 {
+                    leading.as_path()
+                } else {
+                    p.path.as_path()
+                }
+            });
+            let mixer = crate::tracks::Mixer::open(&data, &clip)?;
+            match crate::engine::mux(&tmp, &clip, self.config.height, paths, mixer, job) {
+                Ok(()) => {
+                    job.check()?;
+                    json(&data.join("clip.json"), &clip)?;
+                    fs::remove_file(data.join("input.txt"))?;
+                    fs::rename(&tmp, &dest)?;
+                    native_saved = true;
+                }
+                Err(e) => {
+                    job.check()?;
+                    eprintln!("Media Foundation mux failed: {e:#}");
+                }
+            }
+        }
+        if !native_saved {
+            job.check()?;
+            clip.render(&data, None, offset, &dest, job)?;
+        }
         staging.0 = None;
         Ok(dest)
     }
@@ -597,7 +697,7 @@ pub struct Job {
     pub percent: Arc<AtomicUsize>,
 }
 impl Job {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.cancel.load(Relaxed), "Cancelled");
         Ok(())
     }
@@ -628,6 +728,17 @@ impl Clip {
             self.from >= 0. && self.to <= self.length && length >= 1. / self.fps as f64,
             "Invalid trim range"
         );
+        if let Some(path) = input {
+            let tmp = dest.with_extension("partial.mp4");
+            ensure!(!tmp.exists() && !dest.exists(), "Output already exists");
+            let _cleanup = PartialFile(tmp.clone());
+            let result = crate::engine::export(path, &tmp, self, job);
+            job.check()?;
+            if result.is_ok() {
+                fs::rename(&tmp, dest)?;
+                return Ok(());
+            }
+        }
         let mut cmd = tool("ffmpeg")?;
         cmd.current_dir(data)
             .args(["-nostats", "-progress", "pipe:1"]);
@@ -826,6 +937,8 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
             .spawn()?,
         state: Session::default(),
         nv: false,
+        native: false,
+        repeats: Default::default(),
         listeners: vec![],
         parts: VecDeque::new(),
         next: 0,
@@ -849,11 +962,22 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
 fn read_diagnostics(
     stderr: impl std::io::Read,
     epoch: &std::sync::atomic::AtomicU64,
+    repeats: &AtomicUsize,
 ) -> VecDeque<String> {
     let mut lines = VecDeque::new();
     for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&bytes);
-        if line.contains("[Eval @") {
+        if let Some((_, n)) = line.split_once(" repeated=")
+            && let Ok(n) = n.parse()
+        {
+            repeats.store(n, Relaxed);
+        }
+        if let Some(value) = line.strip_prefix("EPOCH ")
+            && let Ok(t) = value.parse::<f64>()
+            && t.is_finite()
+        {
+            let _ = epoch.compare_exchange(0, t.to_bits(), Release, Relaxed);
+        } else if line.contains("[Eval @") {
             let _ = epoch.compare_exchange(0, audio::clock().to_bits(), Release, Relaxed);
         } else if !line.trim().is_empty() {
             if lines.len() == 24 {
@@ -868,7 +992,7 @@ fn read_diagnostics(
 #[test]
 fn diagnostics_keep_draining_past_old_warning_limit() {
     let output = "warning\n".repeat(10001) + "last error\n";
-    let lines = read_diagnostics(output.as_bytes(), &Default::default());
+    let lines = read_diagnostics(output.as_bytes(), &Default::default(), &Default::default());
     assert_eq!(lines.len(), 24);
     assert_eq!(lines.back().unwrap(), "last error");
 }
@@ -903,6 +1027,8 @@ fn capture_failure_modes() -> Result<()> {
             child,
             state: Session::default(),
             nv: false,
+            native: false,
+            repeats: Default::default(),
             listeners: vec![],
             parts: VecDeque::new(),
             next: 0,
@@ -910,7 +1036,7 @@ fn capture_failure_modes() -> Result<()> {
             started: audio::clock() - 15.,
             last_segment: audio::clock() - 15.,
             diagnostics: Some(thread::spawn(move || {
-                read_diagnostics(stderr, &Default::default())
+                read_diagnostics(stderr, &Default::default(), &Default::default())
             })),
         };
         let c = Settings::default();
@@ -952,5 +1078,172 @@ fn capture_failure_modes() -> Result<()> {
             assert!(recorder.failure_report().contains("completed=2"));
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses the release worker, NVIDIA GPU and generated video only"]
+fn native_replay_join() -> Result<()> {
+    let base = std::env::current_dir()?
+        .join("target")
+        .join(format!("native-join-{}", id()));
+    fs::create_dir(&base)?;
+    let dir = base.join("segments");
+    fs::create_dir(&dir)?;
+    File::create_new(dir.join("encoder.log"))?;
+    let child = Command::new(std::env::current_dir()?.join("target/release/projectecho.exe"))
+        .current_dir(&dir)
+        .args(["--native-worker", "0", "1440", "60", "30", "4"])
+        .spawn()?;
+    let mut r = Recorder {
+        state: Session::default(),
+        native: true,
+        nv: false,
+        repeats: Default::default(),
+        session: Arc::new(SessionDir(dir.clone())),
+        child,
+        listeners: Vec::new(),
+        parts: VecDeque::new(),
+        next: 0,
+        bytes: 0,
+        started: audio::clock(),
+        last_segment: audio::clock(),
+        diagnostics: None,
+    };
+    let config = Settings {
+        native_capture: true,
+        height: 1440,
+        rate: 30,
+        roots: vec![base.clone()],
+        ..Default::default()
+    };
+    thread::sleep(Duration::from_secs(2));
+    crate::ui::test_metrics(&r)?;
+    ensure!(r.child.wait()?.success(), "Synthetic recording failed");
+    r.collect_segments(&config)?;
+    assert_eq!(r.available(), 3);
+    for n in 0..3 {
+        let mut pcm = vec![0u8; audio::BYTES];
+        for pair in pcm.as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&(n as i16 * 1000).to_le_bytes());
+        }
+        fs::write(dir.join(format!("{n}-0.pcm")), pcm)?;
+    }
+    let job = Job::default();
+    crate::engine::leading_group(
+        &dir.join("0.ts"),
+        &dir.join("1.ts"),
+        &base.join("head.ts"),
+        &config,
+        15,
+        &job,
+    )?;
+    let mut shot = r.freeze(&config, "Desktop".into(), 2.25)?;
+    assert!(shot.ready(&r)?);
+    let path = shot.save(2, &job)?;
+    assert!(
+        !path.with_extension("echo").join("render.log").exists(),
+        "Native mux fell back"
+    );
+    let out = tool("ffmpeg")?
+        .arg("-xerror")
+        .arg("-i")
+        .arg(&path)
+        .args(["-progress", "pipe:1", "-f", "null", "-"])
+        .output()?;
+    ensure!(out.status.success(), "Invalid saved video");
+    let report = String::from_utf8(out.stdout)?;
+    println!("{report}");
+    assert_eq!(
+        report
+            .lines()
+            .filter_map(|s| s.strip_prefix("frame="))
+            .next_back(),
+        Some("120")
+    );
+    for size in [None, Some([320, 180]), Some([960, 540])] {
+        let reader = crate::engine::Reader::open(&path, size)?;
+        let [w, h] = size.unwrap_or([2560, 1440]);
+        assert_eq!(reader.size, [w, h]);
+        for time in [0., 0.74, 0.8, 1.9] {
+            if time > 0. {
+                reader.seek(time)?;
+            }
+            let pixels = reader.frame(time)?.context("Missing playback frame")?;
+            assert_eq!(pixels.len(), w * h * 4);
+            let at = |x: usize, y: usize| (y * w + x) * 4;
+            assert!(pixels[at(w * 3 / 4, h / 2)] > pixels[at(w / 4, h / 2)] + 40);
+            assert!(pixels[at(w / 2, h * 3 / 4) + 1] > pixels[at(w / 2, h / 4) + 1] + 40);
+        }
+    }
+    let data = path.with_extension("echo");
+    let mut clip: Clip = serde_json::from_slice(&fs::read(data.join("clip.json"))?)?;
+    for (a, b) in [(0., 2.), (0.25, 1.5)] {
+        clip.from = a;
+        clip.to = b;
+        let output = base.join(format!("export-{a}.mp4"));
+        crate::engine::export(&path, &output, &clip, &job)?;
+        let r = tool("ffmpeg")?
+            .arg("-xerror")
+            .arg("-i")
+            .arg(&output)
+            .args(["-progress", "pipe:1", "-f", "null", "-"])
+            .output()?;
+        ensure!(r.status.success(), "Cannot decode export");
+        assert_eq!(
+            String::from_utf8(r.stdout)?
+                .lines()
+                .filter_map(|s| s.strip_prefix("frame="))
+                .next_back(),
+            Some(if a == 0. { "120" } else { "75" })
+        );
+    }
+    let mut track = claxon::FlacReader::open(data.join("0.flac"))?;
+    assert_eq!(track.streaminfo().samples, Some(96000));
+    let samples = track.samples().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        (samples[71999], samples[72000], samples[168000]),
+        (0, 1000, 2000)
+    );
+    drop(track);
+    // Reuse the three synthetic GOPs to exercise a minute-long off-keyframe cut.
+    let minute = Snapshot {
+        native: true,
+        parts: r.parts.iter().cycle().take(61).cloned().collect(),
+        first: 0,
+        end: 3615,
+        game: "Desktop".into(),
+        config,
+    };
+    let started = std::time::Instant::now();
+    let saved = minute.save(60, &Job::default())?;
+    println!("Synthetic minute saved in {:?}", started.elapsed());
+    assert!(!saved.with_extension("echo").join("render.log").exists());
+    let check = tool("ffmpeg")?
+        .arg("-xerror")
+        .arg("-i")
+        .arg(&saved)
+        .args([
+            "-map",
+            "0:v",
+            "-c",
+            "copy",
+            "-progress",
+            "pipe:1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()?;
+    ensure!(check.status.success(), "Cannot read minute-long clip");
+    assert_eq!(
+        String::from_utf8(check.stdout)?
+            .lines()
+            .filter_map(|s| s.strip_prefix("frame="))
+            .next_back(),
+        Some("3600")
+    );
+    drop(r);
+    fs::remove_dir_all(&base)?;
     Ok(())
 }

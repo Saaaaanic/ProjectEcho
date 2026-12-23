@@ -97,11 +97,20 @@ impl Default for Covers {
         let (tx, results) = mpsc::sync_channel(4);
         thread::spawn(move || {
             for (id, path) in rx {
-                let frame = video(&path, 0., Some(THUMB), false)
+                let frame = crate::engine::Reader::open(&path, Some(THUMB))
+                    .and_then(|r| r.frame(0.))
                     .ok()
-                    .and_then(|child| child.wait_with_output().ok())
-                    .filter(|o| o.status.success() && o.stdout.len() == THUMB[0] * THUMB[1] * 4)
-                    .map(|o| image(&o.stdout, THUMB));
+                    .flatten()
+                    .map(|pixels| image(&pixels, THUMB))
+                    .or_else(|| {
+                        video(&path, 0., Some(THUMB), false)
+                            .ok()
+                            .and_then(|child| child.wait_with_output().ok())
+                            .filter(|o| {
+                                o.status.success() && o.stdout.len() == THUMB[0] * THUMB[1] * 4
+                            })
+                            .map(|o| image(&o.stdout, THUMB))
+                    });
                 if tx.send((id, frame)).is_err() {
                     break;
                 }
@@ -142,45 +151,75 @@ impl Covers {
         None
     }
 }
-fn mixed_audio(path: &Path, clip: &Clip, start: f64) -> Result<Option<Child>> {
-    let mut cmd = tool("ffmpeg")?;
-    cmd.current_dir(path.with_extension("echo"));
-    let (mut graph, mut labels, mut n) = (String::new(), String::new(), 0);
-    for (i, s) in clip.sources.iter().enumerate() {
-        if !s.included(clip.apps) || clip.gain[i] == 0 {
-            continue;
+fn play_frames(
+    path: &Path,
+    start: f64,
+    size: Option<[usize; 2]>,
+    play: bool,
+    fps: f64,
+    tx: mpsc::SyncSender<VideoFrame>,
+) {
+    let mut sent = false;
+    let mut native = || -> Result<()> {
+        let reader = crate::engine::Reader::open(path, size)?;
+        if start > 0. {
+            reader.seek(start)?;
         }
-        cmd.args(["-ss", &start.to_string(), "-i", &format!("{i}.flac")]);
-        graph += &format!("[{n}:a]volume={}[a{n}];", clip.gain[i] as f32 / 100.);
-        labels += &format!("[a{n}]");
-        n += 1;
+        for i in 0u64.. {
+            let time = start + i as f64 / fps;
+            let Some(pixels) = reader.frame(time)? else {
+                ensure!(sent, "Missing initial frame");
+                break;
+            };
+            sent = true;
+            if tx
+                .send(VideoFrame {
+                    pixels,
+                    size: reader.size,
+                })
+                .is_err()
+                || !play
+            {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    if native().is_ok() || sent {
+        return;
     }
-    if n == 0 {
-        return Ok(None);
+    // Compatibility for formats the Windows reader cannot open.
+    let Ok(mut child) = video(path, start, size, play) else {
+        return;
+    };
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(frame) = read_frame(&mut reader, size) {
+            if tx.send(frame).is_err() {
+                break;
+            }
+        }
     }
-    graph += &format!("{labels}amix=inputs={n}:normalize=0,alimiter=latency=1[out]");
-    Ok(Some(
-        cmd.args([
-            "-filter_complex",
-            &graph,
-            "-map",
-            "[out]",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?,
-    ))
+    let _ = child.kill();
+    let _ = child.wait();
+}
+fn strip(path: &Path, duration: f64) -> Result<ColorImage> {
+    let reader = crate::engine::Reader::open(path, Some([96, 54]))?;
+    let mut result = vec![0; 960 * 54 * 4];
+    for i in 0..10 {
+        let time = duration * i as f64 / 10.;
+        reader.seek(time)?;
+        let frame = reader.frame(time)?.context("No filmstrip frame")?;
+        for (row, data) in frame.as_chunks::<{ 96 * 4 }>().0.iter().enumerate() {
+            let start = (row * 960 + i * 96) * 4;
+            result[start..start + 96 * 4].copy_from_slice(data);
+        }
+    }
+    Ok(image(&result, [960, 54]))
 }
 struct Decoder {
-    video: Child,
-    audio: Option<Child>,
+    ready: Option<Receiver<Result<()>>>,
     frames: Receiver<VideoFrame>,
     fps: f64,
     sink: Option<std::sync::Arc<rodio::Sink>>,
@@ -194,14 +233,6 @@ impl Drop for Decoder {
         if let Some(s) = &self.sink {
             s.stop();
         }
-        for child in std::iter::once(&mut self.video).chain(self.audio.iter_mut()) {
-            let _ = child.kill();
-        }
-        let audio = self.audio.take();
-        if let Some(mut a) = audio {
-            thread::spawn(move || a.wait());
-        }
-        let _ = self.video.wait();
     }
 }
 #[derive(Default)]
@@ -228,24 +259,18 @@ impl Player {
     }
     fn load(&mut self, path: &Path, clip: &Clip, play: bool) -> Result<()> {
         let size = (!self.fullscreen).then_some(PREVIEW);
-        let mut video = video(path, self.position, size, play)?;
-        let mut pipe = BufReader::new(video.stdout.take().context("No video stream")?);
         let (tx, frames) = mpsc::sync_channel(if self.fullscreen { 1 } else { 3 });
-        thread::spawn(move || {
-            while let Ok(frame) = read_frame(&mut pipe, size) {
-                if tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
+        let fps = if self.fullscreen {
+            clip.fps as f64
+        } else {
+            (clip.fps as f64).min(30.)
+        };
+        let position = self.position;
+        let file = path.to_owned();
+        thread::spawn(move || play_frames(&file, position, size, play, fps, tx));
         let mut dec = Decoder {
-            fps: if self.fullscreen {
-                clip.fps as f64
-            } else {
-                30.
-            },
-            video,
-            audio: None,
+            fps,
+            ready: None,
             frames,
             sink: None,
             _stream: None,
@@ -253,31 +278,50 @@ impl Player {
             clock: None,
             index: 0,
         };
-        if play && let Some(mut audio) = mixed_audio(path, clip, self.position)? {
-            let mut pipe = audio.stdout.take().context("No audio stream")?;
-            dec.audio = Some(audio);
+        if play
+            && clip
+                .sources
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.included(clip.apps) && clip.gain.get(i).is_some_and(|g| *g > 0))
+        {
             match rodio::OutputStream::try_default() {
                 Ok((stream, handle)) => {
                     let sink = std::sync::Arc::new(rodio::Sink::try_new(&handle)?);
                     sink.pause();
                     dec.sink = Some(sink.clone());
                     dec._stream = Some(stream);
+                    let data = path.with_extension("echo");
+                    let clip = clip.clone();
+                    let (tx, rx) = mpsc::channel();
+                    dec.ready = Some(rx);
                     thread::spawn(move || {
-                        let mut data = [0u8; 3840];
-                        while pipe.read_exact(&mut data).is_ok() {
-                            while sink.len() >= 8 && std::sync::Arc::strong_count(&sink) > 1 {
-                                thread::sleep(Duration::from_millis(5))
+                        let cancelled = || std::sync::Arc::strong_count(&sink) == 1;
+                        let result = (|| -> Result<()> {
+                            let mut mixer = crate::tracks::Mixer::open(&data, &clip)?;
+                            let start = (position * 48000.).round() as usize;
+                            mixer.skip(start, cancelled)?;
+                            let mut remaining =
+                                ((clip.length * 48000.).round() as usize).saturating_sub(start);
+                            let mut first = true;
+                            while remaining > 0 && !cancelled() {
+                                if sink.len() >= 8 {
+                                    thread::sleep(Duration::from_millis(5));
+                                    continue;
+                                }
+                                let n = remaining.min(960);
+                                let pcm = mixer.read(n)?;
+                                sink.append(rodio::buffer::SamplesBuffer::new(2, 48000, pcm));
+                                remaining -= n;
+                                if first {
+                                    let _ = tx.send(Ok(()));
+                                    first = false;
+                                }
                             }
-                            if std::sync::Arc::strong_count(&sink) == 1 {
-                                break;
-                            }
-                            let pcm = data
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|p| i16::from_le_bytes([p[0], p[1]]))
-                                .collect::<Vec<_>>();
-                            sink.append(rodio::buffer::SamplesBuffer::new(2, 48000, pcm));
+                            Ok(())
+                        })();
+                        if let Err(e) = result {
+                            let _ = tx.send(Err(e));
                         }
                     });
                 }
@@ -290,6 +334,17 @@ impl Player {
     }
     pub fn poll(&mut self, ctx: &Egui, end: f64) {
         let Some(d) = &mut self.decoder else { return };
+        if let Some(ready) = &d.ready {
+            match ready.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                    return;
+                }
+                Ok(Err(err)) => self.warning = Some(format!("Audio unavailable: {err}")),
+                _ => {}
+            }
+            d.ready = None;
+        }
         if let Some(t) = d.clock {
             self.position = d.base + t.elapsed().as_secs_f64();
         }
@@ -352,6 +407,10 @@ impl Filmstrip {
         let (tx, rx) = mpsc::sync_channel(1);
         self.pending = Some(rx);
         thread::spawn(move || {
+            if let Ok(img) = strip(&path, duration) {
+                let _ = tx.send(img);
+                return;
+            }
             let Ok(mut cmd) = tool("ffmpeg") else { return };
             let filter = format!(
                 "fps=10/{:.6}:round=up,scale=96:54:flags=fast_bilinear,tpad=stop_mode=clone:stop=10,tile=10x1",
@@ -414,29 +473,24 @@ impl Filmstrip {
 }
 
 #[test]
-#[ignore = "uses the packaged FFmpeg binary"]
 fn preview_audio_respects_mix_and_mute() -> Result<()> {
     let base = std::env::current_dir()?
         .join("target")
         .join(format!("preview-{}", id()));
     let data = base.with_extension("echo");
     fs::create_dir(&data)?;
-    for (i, hz) in [320, 880].iter().enumerate() {
-        ensure!(
-            tool("ffmpeg")?
-                .args([
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("sine=frequency={hz}:duration=0.5"),
-                    "-ar",
-                    "48000"
-                ])
-                .arg(data.join(format!("{i}.flac")))
-                .status()?
-                .success(),
-            "test audio"
-        );
+    for (i, hz) in [320., 880.].iter().enumerate() {
+        let mut n = 0;
+        crate::tracks::encode(&data.join(format!("{i}.flac")), 1, |buf| {
+            for pair in buf.as_chunks_mut::<4>().0 {
+                let value =
+                    (10000. * (n as f64 * std::f64::consts::TAU * hz / 48000.).sin()) as i16;
+                pair[..2].copy_from_slice(&value.to_le_bytes());
+                pair[2..].copy_from_slice(&value.to_le_bytes());
+                n += 1;
+            }
+            Ok(())
+        })?;
     }
     let mut clip = Clip {
         title: String::new(),
@@ -448,21 +502,12 @@ fn preview_audio_respects_mix_and_mute() -> Result<()> {
         length: 0.5,
         fps: 30,
     };
-    let samples = |c: &Clip| -> Result<Vec<u8>> {
-        let out = mixed_audio(&base, c, 0.)?
-            .context("no stream")?
-            .wait_with_output()?;
-        ensure!(
-            out.status.success() && out.stdout.len() > 90000,
-            "audio decode failed"
-        );
-        Ok(out.stdout)
-    };
+    let samples = |c: &Clip| crate::tracks::Mixer::open(&data, c)?.read(24000);
     let pc = samples(&clip)?;
     clip.apps = true;
     assert_ne!(pc, samples(&clip)?);
     clip.gain[1] = 0;
-    assert!(mixed_audio(&base, &clip, 0.)?.is_none());
+    assert!(samples(&clip)?.iter().all(|v| *v == 0));
     for name in ["0.flac", "1.flac"] {
         fs::remove_file(data.join(name))?;
     }

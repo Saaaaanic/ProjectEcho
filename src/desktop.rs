@@ -14,7 +14,7 @@ fn text(data: &[u16]) -> String {
         .to_owned()
 }
 
-pub fn monitors() -> HashMap<String, String> {
+pub fn monitors() -> HashMap<String, (String, String)> {
     let mut names = HashMap::new();
     unsafe {
         let mut count = 0;
@@ -59,8 +59,9 @@ pub fn monitors() -> HashMap<String, String> {
                 && DisplayConfigGetDeviceInfo(&mut target.header) == 0
             {
                 let name = text(&target.monitorFriendlyDeviceName);
-                if !name.is_empty() {
-                    names.insert(text(&src.viewGdiDeviceName), name);
+                let key = text(&target.monitorDevicePath).to_ascii_lowercase();
+                if !key.is_empty() {
+                    names.insert(text(&src.viewGdiDeviceName), (key, name));
                 }
             }
         }
