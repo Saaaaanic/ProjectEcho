@@ -437,6 +437,7 @@ struct App {
     rec: Option<Recorder>,
     nv: bool,
     native_failures: u8,
+    history: std::collections::VecDeque<std::sync::Arc<Part>>,
     stalled_since: Option<f64>,
     retries: StallRetries,
     display: usize,
@@ -450,7 +451,7 @@ struct App {
     last: f64,
     page: String,
 }
-fn trace(base: &Path, event: &str) -> std::io::Result<()> {
+pub(crate) fn trace(base: &Path, event: &str) -> std::io::Result<()> {
     use std::io::Write;
     let path = base.join("capture.log");
     if path.metadata().is_ok_and(|m| m.len() >= 512 * 1024) {
@@ -829,6 +830,7 @@ impl App {
         self.picker.open(self.files.clone(), self.tx.clone(), true)
     }
     fn reset(&mut self) {
+        self.history.clear();
         self.stalled_since = None;
         self.rec = None;
         self.shot = None;
@@ -883,7 +885,7 @@ impl App {
                 self.paused = true;
                 let native = self.c.native_capture && self.native_failures < 2;
                 let cache = self.c.cache_dir()?;
-                let recorder = Recorder::start(&cache, &self.c, h, self.nv, native)
+                let mut recorder = Recorder::start(&cache, &self.c, h, self.nv, native)
                     .map_err(|e| capture_error(&self.base, e, &capture_info(&self.c, self.nv)))?;
                 let _ = trace(
                     &self.base,
@@ -894,6 +896,16 @@ impl App {
                         capture_info(&self.c, self.nv)
                     ),
                 );
+                if !self.history.is_empty() {
+                    recorder.restore_history(std::mem::take(&mut self.history));
+                    let _ = trace(
+                        &self.base,
+                        &format!(
+                            "Restored {}s of replay before restart",
+                            recorder.available()
+                        ),
+                    );
+                }
                 self.rec = Some(recorder);
                 self.paused = false;
             }
@@ -907,7 +919,7 @@ impl App {
                         && err.root_cause().downcast_ref::<std::io::Error>().is_none();
                     let retry = !r.native
                         && !fallback
-                        && err.is::<CaptureStall>()
+                        && (err.is::<CaptureStall>() || err.is::<FfmpegExit>())
                         && self.retries.allow(audio::clock());
                     let details = format!(
                         "{} {} {}",
@@ -916,7 +928,11 @@ impl App {
                         r.failure_report()
                     );
                     let pending = self.shot.is_some();
+                    let history = r.take_history();
                     self.reset();
+                    if recovering || fallback || retry {
+                        self.history = history;
+                    }
                     if pending {
                         self.main.window.notify(
                             "Replay interrupted",
@@ -928,11 +944,14 @@ impl App {
                         let msg = if self.native_failures == 1 {
                             "Retrying native capture"
                         } else {
-                            self.nv = false;
+                            self.nv = true;
                             "Switching to FFmpeg"
                         };
                         let _ = trace(&self.base, &format!("{msg} after {err:#} | {details}"));
-                        self.main.window.notify(msg, "Replay history will refill.");
+                        self.main.window.notify(
+                            msg,
+                            "Completed replay segments retained. A recording gap may occur.",
+                        );
                         return Ok(());
                     }
                     if fallback || retry {
@@ -948,7 +967,7 @@ impl App {
                         if retry {
                             self.main.window.notify(
                                 "Restarting capture",
-                                "No video for 30 seconds. Replay history will refill.",
+                                "Completed replay segments retained.",
                             );
                         }
                         return Ok(());
@@ -1384,6 +1403,7 @@ fn launch() -> Result<()> {
             rec: None,
             nv: false,
             native_failures: 0,
+            history: Default::default(),
             stalled_since: None,
             retries: StallRetries::default(),
             display: 0,

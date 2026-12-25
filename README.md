@@ -17,6 +17,8 @@ Enable **Settings → Recording → Native NVIDIA recorder** to try the Rust wor
 - The tray app and isolated worker both appear as ProjectEcho in Task Manager. The recorder counters combine them. Repeats include static desktop frames. They do not measure game frame drops.
 - The cache holds one-second H.264 segments and separate 48 kHz stereo PCM tracks. History is capped at 2 GiB with another 2 GiB allowance for a pending save. At 30 Mbps, ten minutes of video alone exceeds 2 GiB. Lower the bitrate for more history.
 - Native saves encode FLAC sidecars in Rust. For a cut between keyframes, the worker can rebuild just the opening fraction of a second and copy the rest after checking H.264 headers. Windows Media Foundation writes H.264/AAC MP4 files and handles playback and exports. The editor still transfers decoded pixels through system memory.
+- The native worker queues up to four seconds of compressed packets with an 8 MiB payload cap. When full, it waits up to three seconds for space. The GPU texture pool stays fixed. The log reports slow writes and encoder calls, scheduler lag and queue pressure.
+- Completed segments survive automatic worker retries. Saves that span a restart skip missing time and use background FFmpeg encoding. An interrupted duration picker may need to be reopened. Exiting the app, pausing, or changing the display still clears history.
 - Capture retries once before switching to FFmpeg on repeated native failures. See **Settings → General → Open log** for the selected backend and reason. FFmpeg remains bundled for capture on other GPUs, unsupported cuts, legacy media and recovery. No NVIDIA SDK installation is required.
 
 ## Measuring a trial

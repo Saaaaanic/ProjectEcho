@@ -204,6 +204,15 @@ impl std::fmt::Display for WorkerExit {
     }
 }
 impl std::error::Error for WorkerExit {}
+#[derive(Debug)]
+pub struct FfmpegExit(std::process::ExitStatus);
+impl std::fmt::Display for FfmpegExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FFmpeg exited ({})", self.0)
+    }
+}
+impl std::error::Error for FfmpegExit {}
+
 pub struct Recorder {
     pub state: Session,
     pub nv: bool,
@@ -214,6 +223,7 @@ pub struct Recorder {
     listeners: Vec<thread::JoinHandle<()>>,
     parts: VecDeque<Arc<Part>>,
     pub next: usize,
+    prefix: usize,
     bytes: u64,
     started: f64,
     last_segment: f64,
@@ -230,6 +240,16 @@ impl Drop for Recorder {
     }
 }
 impl Recorder {
+    pub fn take_history(&mut self) -> VecDeque<Arc<Part>> {
+        self.bytes = 0;
+        std::mem::take(&mut self.parts)
+    }
+    pub fn restore_history(&mut self, parts: VecDeque<Arc<Part>>) {
+        debug_assert!(self.parts.is_empty() && self.next == 0);
+        self.bytes = parts.iter().map(|p| p.bytes).sum();
+        self.prefix = parts.len();
+        self.parts = parts;
+    }
     pub fn backend(&self) -> &'static str {
         if self.native {
             "Native NVENC"
@@ -356,6 +376,7 @@ impl Recorder {
             listeners,
             parts: VecDeque::new(),
             next: 0,
+            prefix: 0,
             bytes: 0,
             started: audio::clock(),
             last_segment: audio::clock(),
@@ -374,7 +395,7 @@ impl Recorder {
             if self.native {
                 return Err(WorkerExit(status).into());
             }
-            bail!("FFmpeg exited ({status})");
+            return Err(FfmpegExit(status).into());
         }
         let previous = self.next;
         self.collect_segments(c)
@@ -487,9 +508,10 @@ impl Recorder {
         self.parts.len()
     }
     pub fn freeze(&self, c: &Settings, game: String, elapsed: f64) -> Result<Snapshot> {
-        let end = (elapsed * c.fps as f64).floor() as usize;
+        // Only complete seconds survive a restart. Omit the gap from both clocks.
+        let end = self.prefix * c.fps as usize + (elapsed.max(0.) * c.fps as f64).floor() as usize;
         ensure!(end >= c.fps as usize, "Replay is warming up");
-        let first = self.next - self.parts.len();
+        let first = self.prefix + self.next - self.parts.len();
         ensure!(end / c.fps as usize > first, "Waiting for video");
         Ok(Snapshot {
             native: self.native,
@@ -519,13 +541,13 @@ impl Snapshot {
         let limit = self.end.div_ceil(self.config.fps as usize);
         while self.first + self.parts.len() < limit {
             let n = self.first + self.parts.len();
-            if n >= r.next {
+            if n >= r.prefix + r.next {
                 return Ok(false);
             }
             self.parts.push_back(
                 r.parts
                     .get(
-                        n.checked_sub(r.next - r.parts.len())
+                        n.checked_sub(r.prefix + r.next - r.parts.len())
                             .context("Replay expired")?,
                     )
                     .context("Missing segment")?
@@ -567,7 +589,10 @@ impl Snapshot {
             .collect();
         let leading = data.join("leading.ts");
         let _scratch = PartialFile(leading.clone());
-        let smart = if self.native && skip > 0 && parts.len() > 1 {
+        let crosses_restart = parts
+            .windows(2)
+            .any(|pair| !Arc::ptr_eq(&pair[0]._session, &pair[1]._session));
+        let smart = if !crosses_restart && self.native && skip > 0 && parts.len() > 1 {
             let result = crate::engine::leading_group(
                 &parts[0].path,
                 &parts[1].path,
@@ -643,7 +668,7 @@ impl Snapshot {
         };
         let offset = if smart { 0. } else { skip as f64 / fps as f64 };
         let mut native_saved = false;
-        if self.native && offset == 0. {
+        if !crosses_restart && self.native && offset == 0. {
             let tmp = dest.with_extension("partial.mp4");
             ensure!(!tmp.exists() && !dest.exists(), "Clip already exists");
             let _cleanup = PartialFile(tmp.clone());
@@ -671,7 +696,7 @@ impl Snapshot {
         }
         if !native_saved {
             job.check()?;
-            clip.render(&data, None, offset, &dest, job)?;
+            clip.render_video(&data, None, offset, &dest, job, crosses_restart)?;
         }
         staging.0 = None;
         Ok(dest)
@@ -722,6 +747,17 @@ impl Clip {
         offset: f64,
         dest: &Path,
         job: &Job,
+    ) -> Result<()> {
+        self.render_video(data, input, offset, dest, job, false)
+    }
+    fn render_video(
+        &self,
+        data: &Path,
+        input: Option<&Path>,
+        offset: f64,
+        dest: &Path,
+        job: &Job,
+        reencode: bool,
     ) -> Result<()> {
         let length = self.to - self.from;
         ensure!(
@@ -779,7 +815,7 @@ impl Clip {
             cmd.args(["-map", "0:v", "-map", "[m]"]);
         }
         let start = offset + self.from;
-        if start == 0. {
+        if start == 0. && !reencode {
             cmd.args(["-c:v", "copy"]);
         } else {
             cmd.args([
@@ -942,6 +978,7 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
         listeners: vec![],
         parts: VecDeque::new(),
         next: 0,
+        prefix: 0,
         bytes: 0,
         started: audio::clock(),
         last_segment: audio::clock(),
@@ -951,6 +988,15 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
     assert!(recorder.child.wait()?.success());
     recorder.collect_segments(&config)?;
     assert_eq!(recorder.next, 329);
+    let bytes = recorder.bytes;
+    let history = recorder.take_history();
+    recorder.next = 0;
+    recorder.restore_history(history);
+    assert_eq!(recorder.bytes, bytes);
+    let mut held = recorder.freeze(&config, "Desktop".into(), 0.)?;
+    assert_eq!(held.available(), 300);
+    assert!(held.ready(&recorder)?);
+    drop(held);
     assert_eq!(recorder.available(), 300);
     assert!(!dir.join("0.ts").exists());
     assert!(dir.join("329.ts").exists());
@@ -965,12 +1011,22 @@ fn read_diagnostics(
     repeats: &AtomicUsize,
 ) -> VecDeque<String> {
     let mut lines = VecDeque::new();
+    let mut last_warning = None;
     for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
         let line = String::from_utf8_lossy(&bytes);
         if let Some((_, n)) = line.split_once(" repeated=")
             && let Ok(n) = n.parse()
         {
             repeats.store(n, Relaxed);
+            continue;
+        }
+        if (line.starts_with("Slow ") || line.starts_with("Capture catching up"))
+            && last_warning
+                .is_none_or(|t: std::time::Instant| t.elapsed() >= Duration::from_secs(5))
+            && let Some(base) = std::env::var_os("LOCALAPPDATA")
+        {
+            last_warning = Some(std::time::Instant::now());
+            let _ = crate::ui::trace(&PathBuf::from(base).join("ProjectEcho"), &line);
         }
         if let Some(value) = line.strip_prefix("EPOCH ")
             && let Ok(t) = value.parse::<f64>()
@@ -1032,6 +1088,7 @@ fn capture_failure_modes() -> Result<()> {
             listeners: vec![],
             parts: VecDeque::new(),
             next: 0,
+            prefix: 0,
             bytes: 0,
             started: audio::clock() - 15.,
             last_segment: audio::clock() - 15.,
@@ -1105,6 +1162,7 @@ fn native_replay_join() -> Result<()> {
         listeners: Vec::new(),
         parts: VecDeque::new(),
         next: 0,
+        prefix: 0,
         bytes: 0,
         started: audio::clock(),
         last_segment: audio::clock(),
@@ -1213,7 +1271,7 @@ fn native_replay_join() -> Result<()> {
         first: 0,
         end: 3615,
         game: "Desktop".into(),
-        config,
+        config: config.clone(),
     };
     let started = std::time::Instant::now();
     let saved = minute.save(60, &Job::default())?;
@@ -1243,6 +1301,40 @@ fn native_replay_join() -> Result<()> {
             .next_back(),
         Some("3600")
     );
+    // Mimic a fresh worker with its own local segment numbering.
+    let history = r.take_history();
+    let next_dir = base.join("restarted");
+    fs::create_dir(&next_dir)?;
+    fs::hard_link(dir.join("0.ts"), next_dir.join("0.ts"))?;
+    fs::hard_link(dir.join("0-0.pcm"), next_dir.join("0-0.pcm"))?;
+    fs::write(next_dir.join("1.ts"), b"open")?;
+    r.session = Arc::new(SessionDir(next_dir));
+    r.next = 0;
+    r.restore_history(history);
+    let mut across = r.freeze(&config, "Desktop".into(), 1.)?;
+    assert!(!across.ready(&r)?);
+    r.collect_segments(&config)?;
+    assert!(across.ready(&r)?);
+    assert_eq!(across.available(), 4);
+    let output = across.save(2, &Job::default())?;
+    let result = tool("ffmpeg")?
+        .arg("-xerror")
+        .arg("-i")
+        .arg(&output)
+        .args(["-progress", "pipe:1", "-f", "null", "-"])
+        .output()?;
+    ensure!(result.status.success(), "Restart clip failed to decode");
+    assert_eq!(
+        String::from_utf8(result.stdout)?
+            .lines()
+            .filter_map(|s| s.strip_prefix("frame="))
+            .next_back(),
+        Some("120")
+    );
+    let mut track = claxon::FlacReader::open(output.with_extension("echo").join("0.flac"))?;
+    let audio = track.samples().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((audio[95999], audio[96000]), (2000, 0));
+    drop(track);
     drop(r);
     fs::remove_dir_all(&base)?;
     Ok(())

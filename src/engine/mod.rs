@@ -24,9 +24,75 @@ use windows::Win32::{
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
 };
 
+// Reserve only packet descriptors up front. Payloads grow with actual backlog.
+const MAX_BYTES: usize = 8 << 20;
+const WAIT_LIMIT: Duration = Duration::from_secs(3);
+
+fn enqueue(
+    tx: &mpsc::SyncSender<Vec<u8>>,
+    queued: &AtomicUsize,
+    mut packet: Vec<u8>,
+) -> Result<()> {
+    let size = packet.capacity();
+    ensure!(size <= MAX_BYTES, "Encoded packet too large: {size}");
+    let start = Instant::now();
+    loop {
+        if queued
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n + size <= MAX_BYTES).then_some(n + size)
+            })
+            .is_ok()
+        {
+            match tx.try_send(packet) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    queued.fetch_sub(size, Ordering::Relaxed);
+                    match err {
+                        mpsc::TrySendError::Disconnected(_) => {
+                            anyhow::bail!("Cache writer disconnected")
+                        }
+                        mpsc::TrySendError::Full(p) => packet = p,
+                    }
+                }
+            }
+        }
+        ensure!(
+            start.elapsed() < WAIT_LIMIT,
+            "Cache writer blocked for 3s queued_bytes={} packet_bytes={size}",
+            queued.load(Ordering::Relaxed)
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn stalled_writer_recovers_and_disconnect_is_distinct() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let queued = Arc::new(AtomicUsize::new(0));
+    enqueue(&tx, &queued, vec![0; MAX_BYTES]).unwrap();
+    let count = queued.clone();
+    let reader = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(650));
+        let size = rx.recv().unwrap().capacity();
+        count.fetch_sub(size, Ordering::Relaxed);
+        assert_eq!(rx.recv().unwrap(), vec![7]);
+    });
+    enqueue(&tx, &queued, vec![7]).unwrap();
+    reader.join().unwrap();
+    assert_eq!(queued.load(Ordering::Relaxed), 1);
+    assert!(
+        enqueue(&tx, &queued, vec![1])
+            .unwrap_err()
+            .to_string()
+            .contains("disconnected")
+    );
+    assert_eq!(queued.load(Ordering::Relaxed), 1);
+}
+
 fn write_segments(rx: mpsc::Receiver<Vec<u8>>, fps: u64, queued: &AtomicUsize) -> Result<()> {
     let mut segment = None;
     for (n, data) in rx.into_iter().enumerate() {
+        let started = Instant::now();
         let n = n as u64;
         if n.is_multiple_of(fps) {
             segment = Some(transport::Segment::open(n / fps)?);
@@ -35,7 +101,11 @@ fn write_segments(rx: mpsc::Receiver<Vec<u8>>, fps: u64, queued: &AtomicUsize) -
             .as_mut()
             .context("No segment")?
             .frame(&data, n % fps, fps)?;
-        queued.fetch_sub(data.len(), Ordering::Relaxed);
+        let backlog = queued.fetch_sub(data.capacity(), Ordering::Relaxed);
+        let ms = started.elapsed().as_millis();
+        if ms >= 100 {
+            eprintln!("Slow cache write frame={n} write_ms={ms} queued_bytes={backlog}");
+        }
     }
     Ok(())
 }
@@ -88,7 +158,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .map(|i| gpu::Capture::start(&gpu, i, border))
         .transpose()?;
     let fps = u64::from(fps);
-    let (tx, rx) = mpsc::sync_channel(32);
+    let (tx, rx) = mpsc::sync_channel(fps as usize * 4);
     let queued = Arc::new(AtomicUsize::new(0));
     let tally = queued.clone();
     let writer = thread::spawn(move || {
@@ -102,20 +172,43 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut origin = None;
 
     let drain = |encoder: &mut nvenc::Encoder, received: &mut u64, wait: bool| -> Result<bool> {
-        if let Some(packet) = encoder.receive(*received as usize % COUNT, *received, wait)? {
-            let pending = queued.fetch_add(packet.len(), Ordering::Relaxed) + packet.len();
-            ensure!(pending <= 4 * 1024 * 1024, "Encoded queue exceeded 4 MiB");
-            tx.try_send(packet)
-                .map_err(|_| anyhow::anyhow!("Cache writer unavailable or overloaded"))?;
+        let start = Instant::now();
+        let packet = encoder.receive(*received as usize % COUNT, *received, wait)?;
+        let ms = start.elapsed().as_millis();
+        if ms >= 100 {
+            eprintln!(
+                "Slow encoder receive_ms={ms} queued_bytes={}",
+                queued.load(Ordering::Relaxed)
+            );
+        }
+        if let Some(packet) = packet {
+            enqueue(&tx, &queued, packet)?;
             *received += 1;
             return Ok(true);
         }
         Ok(false)
     };
+    let mut catching_up = false;
     while limit == 0 || sent < limit * fps {
         if let Some(zero) = origin {
             let delay: f64 = zero + sent as f64 / fps as f64 - crate::audio::clock();
-            ensure!(delay > -1., "Capture scheduler over one second behind");
+            ensure!(
+                delay > -8.,
+                "Capture fell {:.2}s behind queued_bytes={}",
+                -delay,
+                queued.load(Ordering::Relaxed)
+            );
+            if delay < -0.25 && !catching_up {
+                eprintln!(
+                    "Capture catching up lag_ms={:.0} queued_bytes={}",
+                    -delay * 1000.,
+                    queued.load(Ordering::Relaxed)
+                );
+                catching_up = true;
+            }
+            if delay >= -0.02 {
+                catching_up = false;
+            }
             if delay > 0. {
                 thread::sleep(Duration::from_secs_f64(delay))
             }
@@ -158,7 +251,12 @@ pub fn run(args: &[String]) -> Result<()> {
             gpu.convert(tex, slot)?;
             origin.get_or_insert_with(crate::audio::clock);
         }
+        let submit = Instant::now();
         encoder.submit(slot, sent)?;
+        let ms = submit.elapsed().as_millis();
+        if ms >= 100 {
+            eprintln!("Slow encoder submit_ms={ms}");
+        }
         sent += 1;
         if sent.is_multiple_of(fps * 5) {
             eprintln!("NATIVE frames={sent} repeated={repeated}");
