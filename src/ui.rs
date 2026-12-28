@@ -442,7 +442,7 @@ struct App {
     retries: StallRetries,
     display: usize,
     shot: Option<Snapshot>,
-    requested: Option<usize>,
+    requested: Option<ReplayLength>,
     work: Option<Work>,
     files: Catalog,
     detector: crate::desktop::Detector,
@@ -482,7 +482,7 @@ fn capture_info(c: &Settings, nv: bool) -> String {
     };
     let connected = displays().iter().any(|(name, _, _)| name == &c.monitor);
     format!(
-        "{} monitor={} connected={connected} {}p {}fps {}Mbps window={}min cache={} free={space}",
+        "{} monitor={} connected={connected} {}p {}fps {}Mbps window={}min budget={}MiB cache={} free={space}",
         if nv {
             "FFmpeg preference=NVENC"
         } else {
@@ -493,6 +493,7 @@ fn capture_info(c: &Settings, nv: bool) -> String {
         c.fps,
         c.rate,
         c.minutes,
+        c.cache_budget() >> 20,
         cache.display()
     )
 }
@@ -652,6 +653,7 @@ impl App {
                 && (4..=50).contains(&c.rate)
                 && (15..=120).contains(&c.fps)
                 && (1..=10).contains(&c.minutes)
+                && c.cache_limit_mib != Some(0)
                 && !c.monitor.is_empty(),
             "Choose a display and valid recording settings"
         );
@@ -854,8 +856,9 @@ impl App {
                 let path = match result {
                     Ok(p) => p,
                     Err(err) => {
-                        self.main.window.notify("Save failed", &err.to_string());
-                        self.main.send("notice", json!(err.to_string()));
+                        let _ = trace(&self.base, &format!("SAVE FAILED {err:#}"));
+                        self.main.window.notify("Save failed", &format!("{err:#}"));
+                        self.main.send("notice", json!(format!("{err:#}")));
                         return Ok(());
                     }
                 };
@@ -1002,12 +1005,34 @@ impl App {
                         ),
                     );
                 }
-                if let Some(shot) = &mut self.shot
-                    && shot.ready(r)?
-                    && let Some(n) = self.requested.take()
-                {
-                    let s = self.shot.take().context("Missing replay")?;
-                    self.work(move |job| s.save(n, job))?;
+                if let Some(shot) = &mut self.shot {
+                    let before = shot.available();
+                    if shot.ready(r)? {
+                        let available = shot.available();
+                        if before != available {
+                            let _ = trace(
+                                &self.base,
+                                &format!(
+                                    "Replay cache limit: offered={before}s final={available}s"
+                                ),
+                            );
+                            self.picker.send("available", json!(available));
+                        }
+                        if let Some(request) = self.requested.take() {
+                            if let Some(n) = request.resolve(available) {
+                                let s = self.shot.take().context("Missing replay")?;
+                                self.work(move |job| {
+                                    s.save(n, job).with_context(|| {
+                                        format!("Saving {n}s of {available}s failed")
+                                    })
+                                })?;
+                            } else {
+                                self.picker
+                                    .open(self.files.clone(), self.tx.clone(), true)?;
+                                self.picker.send("notice", json!(format!("Only {available}s fit in the replay cache. Choose a shorter clip.")));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1079,11 +1104,12 @@ impl App {
             "cancel" => return self.action(self.picker.window.0, 17),
             "save" => {
                 let n = v["seconds"].as_u64().unwrap_or(0) as usize;
-                ensure!(
-                    n > 0 && n <= self.shot.as_ref().context("No replay")?.available(),
-                    "Duration unavailable"
-                );
-                self.requested = Some(n);
+                self.shot.as_ref().context("No replay")?;
+                self.requested = Some(if v["all"] == true {
+                    ReplayLength::All
+                } else {
+                    ReplayLength::Exact(n)
+                });
                 self.picker.close();
             }
             "refresh" => self.browse()?,

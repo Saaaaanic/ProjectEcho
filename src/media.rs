@@ -70,6 +70,8 @@ pub struct Settings {
     #[serde(default)]
     pub cache_folder: Option<PathBuf>,
     #[serde(default)]
+    pub cache_limit_mib: Option<u32>,
+    #[serde(default)]
     pub gain: Vec<u32>,
     #[serde(default)]
     pub apps: bool,
@@ -90,6 +92,7 @@ impl Default for Settings {
             native_capture: false,
             capture_border: false,
             cache_folder: None,
+            cache_limit_mib: None,
             monitor: String::new(),
             gain: vec![100],
             apps: false,
@@ -110,6 +113,24 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn recommended_cache_mib(&self) -> u32 {
+        // Reserve a partial GOP at the hotkey and 20% video headroom for TS and bitrate variation.
+        let video = u64::from(self.rate) * 150_000;
+        let pcm = self.sources.len() as u64 * audio::BYTES as u64;
+        let seconds = u64::from(self.minutes) * 60 + 1;
+        (video + pcm)
+            .saturating_mul(seconds)
+            .div_ceil(1 << 20)
+            .min(u32::MAX as u64) as u32
+    }
+
+    pub fn cache_budget(&self) -> u64 {
+        u64::from(
+            self.cache_limit_mib
+                .unwrap_or_else(|| self.recommended_cache_mib()),
+        ) << 20
+    }
+
     pub fn cache_dir(&self) -> Result<PathBuf> {
         let parent = self
             .cache_folder
@@ -471,7 +492,7 @@ impl Recorder {
             self.bytes += bytes;
         }
         let limit = c.minutes as usize * 60;
-        let mut budget = 2 << 30;
+        let mut budget = c.cache_budget();
         if previous != self.next {
             let path: Vec<_> = self
                 .session
@@ -502,6 +523,10 @@ impl Recorder {
             }
         }
         prune(&mut self.parts, &mut self.bytes, limit, budget);
+        ensure!(
+            previous == self.next || !self.parts.is_empty(),
+            "Replay cache too small for one segment. Choose Automatic in Settings > Storage or free disk space."
+        );
         Ok(())
     }
     pub fn available(&self) -> usize {
@@ -523,6 +548,21 @@ impl Recorder {
         })
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub enum ReplayLength {
+    All,
+    Exact(usize),
+}
+impl ReplayLength {
+    pub fn resolve(self, available: usize) -> Option<usize> {
+        match self {
+            Self::All => Some(available),
+            Self::Exact(seconds) => Some(seconds),
+        }
+        .filter(|n| (1..=available).contains(n))
+    }
+}
+
 pub struct Snapshot {
     native: bool,
     parts: VecDeque<Arc<Part>>,
@@ -554,10 +594,17 @@ impl Snapshot {
                     .clone(),
             );
         }
-        while self.parts.iter().map(|p| p.bytes).sum::<u64>() > 2 << 30 {
-            self.parts.pop_front();
-            self.first += 1;
-        }
+        // Delayed hotkey delivery can leave segments beyond the frozen endpoint.
+        self.parts.truncate(limit.saturating_sub(self.first));
+        let previous = self.parts.len();
+        let mut bytes = self.parts.iter().map(|p| p.bytes).sum::<u64>();
+        prune(
+            &mut self.parts,
+            &mut bytes,
+            self.config.minutes as usize * 60 + 1,
+            self.config.cache_budget(),
+        );
+        self.first += previous - self.parts.len();
         Ok(true)
     }
     pub fn save(self, seconds: usize, job: &Job) -> Result<PathBuf> {
@@ -936,14 +983,13 @@ fn five_minute_cache_releases_video_and_audio_but_preserves_pending_save() {
     assert!(!dir.exists());
 }
 
-#[test]
-#[ignore = "requires packaged ffmpeg.exe"]
-fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
+#[cfg(test)]
+fn generated_replay(seconds: usize) -> Result<(Recorder, PathBuf)> {
     let dir = std::env::current_dir()?
         .join("target")
         .join(format!("synthetic-{}", id()));
     fs::create_dir(&dir)?;
-    let mut recorder = Recorder {
+    let recorder = Recorder {
         session: Arc::new(SessionDir(dir.clone())),
         child: tool("ffmpeg")?
             .current_dir(&dir)
@@ -951,7 +997,7 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=128x72:rate=2:duration=330",
+                &format!("testsrc2=size=128x72:rate=2:duration={seconds}"),
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -984,6 +1030,91 @@ fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
         last_segment: audio::clock(),
         diagnostics: None,
     };
+    Ok((recorder, dir))
+}
+
+#[test]
+#[ignore = "requires packaged ffmpeg.exe"]
+fn long_replay() -> Result<()> {
+    let (mut recorder, dir) = generated_replay(602)?;
+    assert!(recorder.child.wait()?.success());
+    let root = dir.join("clips");
+    let config = Settings {
+        minutes: 10,
+        fps: 2,
+        roots: vec![root.clone()],
+        ..Settings::default()
+    };
+    recorder.collect_segments(&config)?;
+    let mut shot = recorder.freeze(&config, "Desktop".into(), 601.)?;
+    assert!(shot.ready(&recorder)?);
+    assert_eq!(shot.available(), 600);
+    let path = shot.save(600, &Job::default())?;
+    let result = tool("ffmpeg")?
+        .arg("-xerror")
+        .arg("-i")
+        .arg(path)
+        .args(["-progress", "pipe:1", "-f", "null", "-"])
+        .output()?;
+    ensure!(result.status.success(), "Cannot decode saved clip");
+    assert_eq!(
+        String::from_utf8(result.stdout)?
+            .lines()
+            .filter_map(|s| s.strip_prefix("frame="))
+            .next_back(),
+        Some("1200")
+    );
+    fs::remove_dir_all(root)?;
+    println!("Decoded ten-minute clip successfully");
+    // Model high-bitrate media without writing several GiB of disposable data.
+    let mut high = config.clone();
+    high.rate = 50;
+    for part in &mut recorder.parts {
+        Arc::get_mut(part).unwrap().bytes = 7_000_000;
+    }
+    recorder.bytes = recorder.parts.iter().map(|p| p.bytes).sum();
+    recorder.collect_segments(&high)?;
+    assert_eq!(recorder.available(), 600);
+    let mut full = recorder.freeze(&high, "Desktop".into(), 601.)?;
+    assert!(full.ready(&recorder)?);
+    assert_eq!(full.available(), 600);
+    drop(full);
+    // Simulate 511 complete 4 MiB segments and a final 1-second segment near the byte cap.
+    recorder.parts.drain(..89);
+    for part in &mut recorder.parts {
+        Arc::get_mut(part).unwrap().bytes = (4 << 20) + 1;
+    }
+    let mut config = config;
+    config.cache_limit_mib = Some(2048);
+    let mut shot = recorder.freeze(&config, "Desktop".into(), 601.5)?;
+    let offered = shot.available();
+    assert!(!shot.ready(&recorder)?);
+    recorder
+        .parts
+        .push_back(recorder.parts.back().unwrap().clone());
+    recorder.next += 1;
+    assert!(shot.ready(&recorder)?);
+    println!("Offered {offered}, final {}", shot.available());
+    assert_eq!((offered, shot.available()), (511, 510));
+    let all = ReplayLength::All.resolve(shot.available()).unwrap();
+    assert_eq!(all, 510);
+    assert_eq!(ReplayLength::Exact(offered).resolve(shot.available()), None);
+    assert_eq!(
+        ReplayLength::Exact(360).resolve(shot.available()),
+        Some(360)
+    );
+    let saved = shot.save(all, &Job::default())?;
+    let clip: Clip =
+        serde_json::from_slice(&fs::read(saved.with_extension("echo").join("clip.json"))?)?;
+    assert_eq!(clip.length, 510.);
+    fs::remove_dir_all(dir.join("clips"))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires packaged ffmpeg.exe"]
+fn synthetic_replay_rolls_past_five_minutes() -> Result<()> {
+    let (mut recorder, dir) = generated_replay(330)?;
     let config = Settings::default();
     assert!(recorder.child.wait()?.success());
     recorder.collect_segments(&config)?;

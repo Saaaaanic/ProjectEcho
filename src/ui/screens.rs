@@ -247,6 +247,7 @@ pub(super) struct Screen {
     progress: Option<u64>,
     notice: Option<(Instant, String)>,
     duration: u64,
+    save_all: bool,
     available: u64,
     game: String,
     pub binding: bool,
@@ -270,6 +271,7 @@ impl Screen {
             progress: None,
             notice: None,
             duration: 30,
+            save_all: false,
             available: 0,
             game: String::new(),
             binding: false,
@@ -385,7 +387,17 @@ impl Screen {
                 self.draft.key = data.as_str().unwrap_or_default().into();
                 self.stop_binding();
             }
+            "available" => {
+                self.available = data.as_u64().unwrap_or_default();
+                if !self.save_all && self.duration > self.available {
+                    self.notify("The last segment filled the cache. Check the shorter duration before saving.");
+                }
+                if self.save_all || self.duration > self.available {
+                    self.duration = self.available;
+                }
+            }
             "picker" => {
+                self.save_all = false;
                 self.available = data["seconds"].as_u64().unwrap_or(0);
                 self.duration = self.available.min(30);
                 self.game = data["game"].as_str().unwrap_or("Desktop").into();
@@ -577,6 +589,9 @@ impl Screen {
         let max = self.available;
         if max == 0 {
             ui.label("Waiting for footage…");
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.send("cancel");
+            }
             return;
         }
         let mut save = false;
@@ -588,7 +603,12 @@ impl Screen {
             ui.label(bold(time(self.duration as f64), 33.).color(V));
         });
         ui.spacing_mut().slider_width = (ui.available_width() - 100.).max(60.);
-        ui.add(Slider::new(&mut self.duration, 1..=max).suffix(" s"));
+        if ui
+            .add(Slider::new(&mut self.duration, 1..=max).suffix(" s"))
+            .changed()
+        {
+            self.save_all = false;
+        }
         ui.horizontal(|ui| {
             for (n, label) in [
                 (15, "15s"),
@@ -606,6 +626,7 @@ impl Screen {
                     .clicked()
                 {
                     self.duration = n;
+                    self.save_all = label == "All";
                 }
             }
         });
@@ -631,7 +652,7 @@ impl Screen {
             self.send("cancel");
         } else if save || ui.input(|i| i.key_pressed(Key::Enter)) {
             self.actions
-                .push(json!({"action":"save","seconds":self.duration}));
+                .push(json!({"action":"save","seconds":self.duration,"all":self.save_all}));
         }
     }
     fn overview(&mut self, ui: &mut Ui) {
@@ -1294,7 +1315,11 @@ impl Screen {
                         ui.add(Slider::new(value, range).suffix(unit));
                     });
                 }
-                ui.label(dim(format!("Approximate video cache at this bitrate: {}. History also depends on audio tracks and available space.",size(d.rate as f64*7_500_000.*d.minutes as f64))));
+                ui.label(dim(format!(
+                    "Recommended replay cache for {} min including audio: {}. Adjust in Storage.",
+                    d.minutes,
+                    size(f64::from(d.recommended_cache_mib()) * 1048576.)
+                )));
             }
             "Audio" => sources(ui, d, &mut self.devices),
             "Storage" => {
@@ -1327,7 +1352,39 @@ impl Screen {
                 if let Ok(p) = d.cache_dir() {
                     ui.label(RichText::new(p.display().to_string()).color(V));
                 }
-                ui.label(dim("Rolling history uses up to 2 GiB. One pending replay can hold another 2 GiB. History shortens below 512 MiB free."));
+                let recommended = d.recommended_cache_mib();
+                let mut automatic = d.cache_limit_mib.is_none();
+                field(
+                    ui,
+                    "Cache size",
+                    "Uses bitrate, replay length and audio tracks.",
+                    |ui| {
+                        if ui.add(check(&mut automatic, "Automatic")).changed() {
+                            d.cache_limit_mib = (!automatic).then_some(recommended);
+                        }
+                    },
+                );
+                if let Some(limit) = &mut d.cache_limit_mib {
+                    field(
+                        ui,
+                        "Custom limit",
+                        "Click to type or drag to adjust.",
+                        |ui| {
+                            ui.add_sized(
+                                [145., 32.],
+                                DragValue::new(limit)
+                                    .range(1..=u32::MAX)
+                                    .speed(8.)
+                                    .suffix(" MiB"),
+                            );
+                        },
+                    );
+                    if *limit < recommended {
+                        ui.label(RichText::new(format!("A full {} min replay may need {} MiB. Older footage may expire sooner.",d.minutes,recommended)).color(V));
+                    }
+                }
+                let budget = d.cache_budget() as f64;
+                ui.label(dim(format!("Up to {} for history, {} total if a pending save holds older footage. Space is used as needed. History shortens below 512 MiB free.",size(budget),size(2.*budget))));
             }
             _ => {
                 ui.label(bold("Game detection", 18.));

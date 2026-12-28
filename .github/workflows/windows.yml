@@ -14,18 +14,22 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2022
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Test and package
+        id: package
         shell: pwsh
         run: |
           cargo test --release --locked --features native-ui-tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./Build.ps1
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          "version=$version" >> $env:GITHUB_OUTPUT
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" ProjectEcho.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
@@ -45,10 +49,15 @@ jobs:
           name: windows
       - name: Publish Windows downloads
         env:
+          VERSION: ${{ needs.build.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" \
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            tag="$tag-build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          fi
+          gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "ProjectEcho for Windows · Build $GITHUB_RUN_NUMBER" \
+            --title "ProjectEcho $VERSION for Windows · Build $GITHUB_RUN_NUMBER" \
             --notes "Windows 11 x64. Exit ProjectEcho before updating. Installer is unsigned." \
             ProjectEcho-Setup.exe ProjectEcho-Windows-x64.zip
